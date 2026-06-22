@@ -1,0 +1,6 @@
+# Track only Python scripts and subfolders in this tree.
+*
+!*/
+!*.py
+!**/*.py
+!.gitignore
