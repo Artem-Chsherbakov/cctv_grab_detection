@@ -4,3 +4,6 @@
 !*.py
 !**/*.py
 !.gitignore
+!.readme.md
+!.requirements.txt
+!.gitattributes
