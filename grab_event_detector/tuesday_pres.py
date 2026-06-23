@@ -99,7 +99,7 @@ def build_rtsp_url(channel: int, stream_type: str) -> str:
 
 
 RTSP_PORT = 554
-WEBCAM_DEVICE_INDEX = 0
+WEBCAM_DEVICE_INDEX = 2
 
 NET = True
 USE_WEBCAM = False
@@ -151,7 +151,7 @@ POSE_MODEL_PATH = "yolo11x-pose.pt"
 TARGET_CLASS_NAMES = ["apple", "orange", "mouse"]
 
 # STEAL zone events, video clips, and spotlight UI apply only to these classes.
-STEAL_TRIGGER_CLASS_NAMES = ["apple"]
+STEAL_TRIGGER_CLASS_NAMES = ["orange"]
 
 # MediaPipe hand landmarks refine palm position and interaction radius.
 HAND_LANDMARKER_MODEL_PATH = Path("hand_landmarker.task")
@@ -232,7 +232,7 @@ OBJECT_MEMORY_MATCH_MAX_PIXELS = 65.0
 OBJECT_MEMORY_MATCH_BOX_SCALE = 0.65
 
 STATUS_PRINT_INTERVAL_SECONDS = 0.50
-ZONE_EVENT_COOLDOWN_SECONDS = 2.0
+ZONE_EVENT_COOLDOWN_SECONDS = 5.0
 
 # On STEAL zone-event trigger: live UI spotlight (bright inside circle only).
 # Not written into saved event video clips.
@@ -253,7 +253,7 @@ SNAPSHOT_DIR = Path("grab_zone_snapshots")
 JPEG_QUALITY = 94
 
 VIDEO_BUFFER_SECONDS = 10.0
-POST_EVENT_SECONDS = 1.0
+POST_EVENT_SECONDS = 5.0
 VIDEO_BUFFER_FPS = 10.0
 VIDEO_BUFFER_JPEG_QUALITY = 82
 STEAL_VIDEO_COOLDOWN_SECONDS = 5.0
