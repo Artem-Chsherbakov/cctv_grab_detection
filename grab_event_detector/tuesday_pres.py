@@ -99,7 +99,7 @@ def build_rtsp_url(channel: int, stream_type: str) -> str:
 
 
 RTSP_PORT = 554
-WEBCAM_DEVICE_INDEX = 2
+WEBCAM_DEVICE_INDEX = 0
 
 NET = True
 USE_WEBCAM = False
