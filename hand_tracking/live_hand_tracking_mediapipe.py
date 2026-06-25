@@ -57,7 +57,11 @@ FINGER_GRAB_CHAINS = (
 )
 
 PALM_CENTER_INDICES = (0, 5, 9, 13, 17)
+FINGERTIP_INDICES = (4, 8, 12, 16, 20)
 OVERLAP_FRACTION = 0.18
+# Normalized fingertip spread: open hand ~1.0, tight grab ~0.22 (fraction of hand scale).
+CLUSTER_SPREAD_OPEN_FRACTION = 1.0
+CLUSTER_SPREAD_CLOSED_FRACTION = 0.9
 
 
 def swap_handedness_label(label: str) -> str:
@@ -110,7 +114,7 @@ def palm_faces_camera(
     return not thumb_on_left
 
 
-def finger_grab_score(
+def finger_palm_curl_score(
     tip: tuple[int, int],
     phalanx: tuple[int, int],
     base: tuple[int, int],
@@ -118,7 +122,7 @@ def finger_grab_score(
     overlap_threshold: float,
 ) -> float:
     """
-    Return grab confidence for one finger when its tip curls toward the palm.
+    Return how strongly one finger curls toward the palm center.
 
     The score rises as the fingertip moves closer to the palm center or back
     toward the finger base. Overlap between tip and base yields maximum score.
@@ -145,14 +149,69 @@ def finger_grab_score(
     return max(palm_proximity, base_proximity)
 
 
+def fingertip_cluster_score(
+    points: list[tuple[int, int]],
+    hand_scale: float,
+    overlap_threshold: float,
+) -> float:
+    """
+    Return how tightly fingertip landmarks cluster together.
+
+    Any overlapping pair yields maximum score; otherwise the average pairwise
+    tip distance is mapped from an open-hand spread to a closed grab.
+    """
+    tips = [points[index] for index in FINGERTIP_INDICES]
+    pairwise_distances: list[float] = []
+    for first_index, first_tip in enumerate(tips):
+        for second_tip in tips[first_index + 1:]:
+            distance = euclidean_distance(first_tip, second_tip)
+            pairwise_distances.append(distance)
+            if distance <= overlap_threshold:
+                return 1.0
+
+    if not pairwise_distances:
+        return 0.0
+
+    average_spread = sum(pairwise_distances) / len(pairwise_distances)
+    open_spread = hand_scale * CLUSTER_SPREAD_OPEN_FRACTION
+    closed_spread = hand_scale * CLUSTER_SPREAD_CLOSED_FRACTION
+
+    if average_spread <= closed_spread:
+        return 1.0
+    if average_spread >= open_spread:
+        return 0.0
+
+    return max(
+        0.0,
+        min(
+            1.0,
+            1.0
+            - (average_spread - closed_spread) / (open_spread - closed_spread),
+        ),
+    )
+
+
+def combine_grab_scores(palm_score: float, cluster_score: float) -> float:
+    """
+    Merge palm-center curl and fingertip clustering.
+
+    Full confidence needs both signals; either alone contributes partial score.
+    """
+    if palm_score <= 0.0 and cluster_score <= 0.0:
+        return 0.0
+
+    agreement = min(palm_score, cluster_score)
+    return max(palm_score, cluster_score) * (0.5 + 0.5 * agreement)
+
+
 def compute_grab_confidence(
     points: list[tuple[int, int]],
     handedness_label: str,
 ) -> float:
     """
-    Estimate grab confidence from finger curl geometry.
+    Estimate grab confidence from palm-center curl and fingertip clustering.
 
-    Any single curling finger can raise confidence; scores are not averaged.
+    Palm curl uses the strongest single finger; clustering uses all fingertips.
     """
     palm_center = compute_palm_center(points)
     if not palm_faces_camera(handedness_label, points[4], palm_center):
@@ -161,9 +220,9 @@ def compute_grab_confidence(
     hand_scale = max(euclidean_distance(points[0], points[9]), 1.0)
     overlap_threshold = hand_scale * OVERLAP_FRACTION
 
-    return max(
+    palm_score = max(
         (
-            finger_grab_score(
+            finger_palm_curl_score(
                 points[tip_index],
                 points[phalanx_index],
                 points[base_index],
@@ -174,6 +233,12 @@ def compute_grab_confidence(
         ),
         default=0.0,
     )
+    cluster_score = fingertip_cluster_score(
+        points,
+        hand_scale,
+        overlap_threshold,
+    )
+    return combine_grab_scores(palm_score, cluster_score)
 
 
 def download_model(model_path: Path) -> None:
@@ -259,6 +324,20 @@ def draw_hand(
             -1,
             cv2.LINE_AA,
         )
+
+        text = f'{landmark_index}'
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        font_scale = 0.6
+        font_color = (0, 0, 0)  # Black text
+        font_thickness = 2
+
+        # 5. Automatically center the text label inside the circle
+        text_size, _ = cv2.getTextSize(text, font, font_scale, font_thickness)
+        text_w, text_h = text_size[0], text_size[1]
+        text_origin = (point[0] - text_w // 2, point[1] + text_h // 2)
+
+        # 6. Apply the label to the image
+        cv2.putText(frame, text, text_origin, font, font_scale, font_color, font_thickness, cv2.LINE_AA)
 
     if handedness is not None:
         label = swap_handedness_label(handedness.category_name or "Hand")
