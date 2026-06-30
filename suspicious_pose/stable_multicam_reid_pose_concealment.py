@@ -5,6 +5,7 @@ import csv
 import json
 import math
 import os
+import queue
 import threading
 from collections import deque
 from dataclasses import dataclass, field
@@ -23,6 +24,14 @@ os.environ.setdefault(
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import cv2
+import sys
+print("[PYTHON]", sys.executable)
+print("[CV2 FILE]", cv2.__file__)
+print("[CV2 VERSION]", cv2.__version__)
+
+for line in cv2.getBuildInformation().splitlines():
+    if "GUI:" in line:
+        print("[CV2 GUI]", line.strip())
 import numpy as np
 import torch
 from ultralytics import YOLO
@@ -33,28 +42,153 @@ except Exception:  # Optional dependency; a deterministic greedy fallback is use
     linear_sum_assignment = None
 
 
+'''
+python stable_multicam_reid_pose_concealment.py --model yolo11m-pose.engine --detector-workers 1 --detector-batch-size 1 --imgsz 896 --frame-queue-size 2 --idle-scan-seconds 0.001 --tracked-idle-scan-seconds 0.001 --active-min-interval 0 --batch-gather-ms 50 --no-explicit-cuda-streams
+'''
+
+
+'''
+yolo export model=yolo11m-pose.pt format=engine imgsz=640 batch=5 dynamic=False half=True device=0 workspace=6
+'''
+
+'''
+python stable_multicam_reid_pose_concealment.py --setup-source-zones --setup-channel 14
+'''
+
+
 # =============================================================================
 # Configuration
 # =============================================================================
-
+SINGLE_CHANNEL = True
 #CHANNELS = [13, 14]
-CHANNELS = [5, 6, 7, 8, 9, 10, 11, 13, 14, 15]
+#CHANNELS = [5, 6, 7, 8, 9, 10, 11, 13, 14, 15]
+#CHANNELS = [10, 11, 14, 15]
+if SINGLE_CHANNEL:
+    CHANNELS = [10, 11, 14, 15]
+    #CHANNELS = [14]
+else:
+    #CHANNELS = [10, 11, 14, 15]
+    CHANNELS = [5, 6, 7, 8, 9, 10, 11, 13, 14, 15]
 HOST = "192.168.3.11"
 RTSP_PORT = 554
 DEFAULT_STREAM_TYPE = "sub"
 
-DETECTOR_MODEL_PATH = "yolo11x.pt"
+DETECTOR_MODEL_PATH = "yolo11x-pose.pt"
 PERSON_CLASS_ID = 0
-# YOLO runs at a low threshold so weak detections can recover an existing
+POSE_KEYPOINT_THRESHOLD = 0.30
+DRAW_POSE_SKELETON = False
+# Production UI is intentionally quiet. Enable this to render inferred anchors,
+# keypoint indices, ReID scores, and worker/ReID diagnostics.
+UI_DEBUG_MODE = False
+DRAW_POSE_KEYPOINT_INDEXES = False
+
+# Source-to-concealment behavior analysis. Source contact is detected with both
+# the raw wrist and the forearm-extrapolated palm. A source contact arms only
+# that hand; the timer is local to the camera track and therefore never mixes
+# image coordinates from different channels.
+SOURCE_CONTACT_MIN_FRAMES = 2
+SOURCE_TO_CONCEALMENT_TIMEOUT_SECONDS = 4.0
+CONCEALMENT_SHORT_DWELL_SECONDS = 0.25
+CONCEALMENT_LONG_DWELL_SECONDS = 0.45
+CONCEALMENT_MIN_HIT_FRAMES = 3
+CONCEALMENT_EVENT_MIN_SCORE = 4
+HEAD_SCAN_CONTEXT_SECONDS = 2.0
+HEAD_YAW_DIRECTION_THRESHOLD = 0.18
+HEAD_YAW_CHANGE_MIN_INTERVAL_SECONDS = 0.18
+PALM_EXTENSION_FOREARM = 0.42
+POCKET_DOWN_LEG_FRACTION = 0.18
+
+# Normalized by shoulder-centre to hip-centre distance (torso scale).
+CONCEALMENT_POINT_THRESHOLDS = {
+    "left_pocket": 0.32,
+    "right_pocket": 0.32,
+    "waistband": 0.30,
+    "left_chest": 0.29,
+    "right_chest": 0.29,
+    "collar": 0.28,
+    "left_armpit": 0.28,
+    "right_armpit": 0.28,
+    "face": 0.28,
+    "left_boot": 0.32,
+    "right_boot": 0.32,
+}
+SLEEVE_SEGMENT_THRESHOLD = 0.18
+
+COCO_SKELETON = (
+    (0, 1), (0, 2), (1, 3), (2, 4),
+    (3, 5), (4, 6), (5, 6),
+    (5, 7), (7, 9),
+    (6, 8), (8, 10),
+    (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15),
+    (12, 14), (14, 16),
+)
+# YOLO Pose runs at a low threshold so weak person-pose boxes can recover an existing
 # trajectory. Only detections above CONFIDENCE_THRESHOLD may start a new track.
 DETECTOR_LOW_CONFIDENCE = 0.12
-CONFIDENCE_THRESHOLD = 0.45
+CONFIDENCE_THRESHOLD = 0.35
 # 832 uses about 1.69x as many detector pixels as 640 and is the default
 # high-fidelity setting for the available additional VRAM.
 IMAGE_SIZE = 960
 MAX_DETECTIONS_PER_CAMERA = 60
-# Wait briefly for slower camera threads so detector calls contain fuller batches.
-INFERENCE_BATCH_GATHER_SECONDS = 0.012
+# Low-latency scheduler settings. Frames are queued per camera instead of being
+# overwritten while inference is busy. Smaller detector batches reduce the
+# time between updates for each channel; tune upward if throughput improves on
+# the target GPU.
+CAPTURE_FRAME_QUEUE_SIZE = 2
+# Use the available VRAM for a larger YOLO Pose batch. This improves aggregate GPU
+# throughput, but motion-priority scheduling is still what saves work when most
+# cameras are idle. The value follows CHANNELS automatically.
+DETECTOR_BATCH_SIZE = min(10, len(CHANNELS))
+INFERENCE_BATCH_GATHER_SECONDS = 0.002
+# Detector worker pool. Every worker owns a separate Ultralytics YOLO Pose instance
+# and, when CUDA is available, a separate CUDA stream. A single coordinator
+# remains the only writer to trackers, identity memory, and visualization state.
+# Start with 1, then compare 2 and len(CHANNELS) using the same camera set.
+DETECTOR_WORKERS = 1
+DETECTOR_RESULT_QUEUE_SIZE = 32
+DETECTOR_USE_EXPLICIT_CUDA_STREAMS = True
+
+# Motion-priority scheduling. Motion is measured on a very small grayscale
+# preview in the capture thread, so every decoded frame can wake an idle camera
+# without running YOLO on every camera continuously. Cameras with live tracks
+# are always treated as active even if the person is seated or temporarily
+# motionless. Idle cameras still receive heartbeat scans to catch static scenes
+# and recover from imperfect motion detection.
+MOTION_ANALYSIS_WIDTH = 160
+MOTION_ANALYSIS_STRIDE = 2
+MOTION_PIXEL_THRESHOLD = 22
+MOTION_ACTIVE_RATIO = 0.006
+MOTION_SCORE_ALPHA = 0.35
+MOTION_ACTIVE_HOLD_SECONDS = 1.50
+IDLE_CAMERA_SCAN_INTERVAL_SECONDS = 0.85
+# A camera that still owns local tracks but currently has no scene motion uses
+# this middle cadence. It keeps seated/occluded people alive without consuming
+# the same detector budget as a camera with active movement.
+TRACKED_IDLE_SCAN_INTERVAL_SECONDS = 0.30
+ACTIVE_CAMERA_MIN_INTERVAL_SECONDS = 0.0
+MOTION_PRIORITY_BONUS = 100.0
+TRACK_PRIORITY_BONUS = 200.0
+# A strongly geometry-matched track does not need a fresh OSNet embedding on
+# every frame. Reusing its recent tracklet embedding lets YOLO process more
+# frames while uncertain/new detections still receive ReID immediately.
+REID_REFRESH_SECONDS = 3.00
+REID_REUSE_MIN_IOU = 0.45
+REID_REUSE_MAX_CENTER_DISTANCE = 0.035
+
+# ReID is asynchronous and intentionally lower-frequency than detection. New,
+# unresolved, recovered, or fast-moving tracks receive frequent embeddings;
+# stable assigned tracks are refreshed much less often. This protects detector
+# FPS while retaining enough appearance evidence for identity correction.
+REID_UNASSIGNED_REFRESH_SECONDS = 0.65
+REID_AMBIGUOUS_REFRESH_SECONDS = 0.85
+REID_ASSIGNED_REFRESH_SECONDS = REID_REFRESH_SECONDS
+REID_FAST_MOTION_REFRESH_SECONDS = 0.55
+REID_FAST_MOTION_NORMALIZED_SPEED = 0.12
+REID_TASK_QUEUE_SIZE = 256
+REID_RESULT_QUEUE_SIZE = 512
+REID_WORKER_GATHER_SECONDS = 0.010
+REID_RESULT_MAX_AGE_SECONDS = 4.0
 
 DEVICE: int | str = 0 if torch.cuda.is_available() else "cpu"
 USE_HALF = torch.cuda.is_available()
@@ -62,8 +196,9 @@ REID_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
 REID_MODEL_NAME = "osnet_x0_25"
 DEFAULT_REID_WEIGHTS = Path(
-    os.environ.get("REID_WEIGHTS", "osnet_x0_25_msmt17.pt")
+    os.environ.get("REID_WEIGHTS", "../generic_reid/osnet_x0_25_msmt17.pt")
 )
+
 REID_IMAGE_HEIGHT = 256
 REID_IMAGE_WIDTH = 128
 REID_MIN_BOX_HEIGHT = 48
@@ -123,18 +258,19 @@ CANNOT_LINK_MIN_CENTER_DISTANCE = 0.08
 # the collocated/overlapping groups in the installation, for example:
 #   5: {6},
 #   6: {5},
-'''
-SIMULTANEOUS_VISIBILITY: dict[int, set[int]] = {
-    channel: set() for channel in CHANNELS
-}
-'''
-SIMULTANEOUS_VISIBILITY: dict[int, set[int]] = {
-    9: {15},
-    15: {9, 6},
-    6: {15, 8},
-    8: {6},
+SIMULTANEOUS_VISIBILITY = dict()
+if not SINGLE_CHANNEL:
+    SIMULTANEOUS_VISIBILITY: dict[int, set[int]] = {
+        9: {15},
+        15: {9},
+        15: {9, 6},
+        6: {15, 8},
+        8: {6},
 
-}
+    }
+
+
+
 # Active-identity leases and contradiction cleanup. Camera frames are processed
 # asynchronously, so observations within this tolerance are considered
 # simultaneous. A detached assignment keeps its local track alive but blocks
@@ -207,13 +343,23 @@ PROVISIONAL_WINDOW_SECONDS = 20.0
 # candidates must occupy reciprocal zones linked to one another.
 ZONE_BBOX_OVERLAP_MIN_FRACTION = 0.02
 HANDOVER_ZONES_PATH = Path("handover_zones.json")
+SOURCE_ZONES_PATH = Path("production_source_zones.json")
 
 # UI: two camera tiles plus status and validation tiles.
-MOSAIC_COLUMNS = 4
-MOSAIC_ROWS = 3
+if SINGLE_CHANNEL:
+    if len(CHANNELS) == 4:
+        MOSAIC_COLUMNS = 2
+        MOSAIC_ROWS = 2
+    else:
+        MOSAIC_COLUMNS = 1
+        MOSAIC_ROWS = 1
+else:
+    MOSAIC_COLUMNS = 4
+    MOSAIC_ROWS = 3
 TILE_WIDTH = 960
 TILE_HEIGHT = 540
-WINDOW_TITLE = "Topology-Constrained Stable YOLO11 + OSNet Multi-Camera ReID"
+UI_WAIT_MS = 1
+WINDOW_TITLE = "Concurrent YOLO Pose Worker Pool + Async OSNet Multi-Camera ReID"
 WINDOW_WIDTH = MOSAIC_COLUMNS * TILE_WIDTH
 WINDOW_HEIGHT = MOSAIC_ROWS * TILE_HEIGHT
 
@@ -254,6 +400,11 @@ class Detection:
     quality: float = 0.0
     # Low-confidence detections may recover a track but cannot create one.
     can_start_new_track: bool = True
+    # Filled by LocalPersonTracker.update(). Async ReID uses this stable local
+    # trajectory key instead of trying to mutate detections from another thread.
+    assigned_local_id: Optional[int] = None
+    keypoints_xy: Optional[np.ndarray] = None
+    keypoints_conf: Optional[np.ndarray] = None
 
 
 @dataclass
@@ -262,6 +413,37 @@ class EmbeddingSample:
     quality: float
     captured_at: float
     camera_id: int
+
+
+@dataclass
+class PoseDerivedPoints:
+    """Channel-local body anchors inferred from the standard COCO-17 pose."""
+
+    points: dict[str, Point] = field(default_factory=dict)
+    torso_scale: float = 1.0
+    yaw_proxy: Optional[float] = None
+    yaw_direction: int = 0
+
+    def get(self, name: str) -> Optional[Point]:
+        return self.points.get(name)
+
+
+@dataclass
+class HandBehaviorState:
+    source_contact_frames: int = 0
+    source_zone_name: str = ""
+    source_triggered_at: float = -1e9
+    source_armed_until: float = -1e9
+    concealment_target: str = ""
+    concealment_entered_at: float = -1e9
+    concealment_hit_frames: int = 0
+    last_score: int = 0
+
+    def reset_concealment(self) -> None:
+        self.concealment_target = ""
+        self.concealment_entered_at = -1e9
+        self.concealment_hit_frames = 0
+        self.last_score = 0
 
 
 @dataclass
@@ -297,6 +479,25 @@ class LocalPersonTrack:
     replacement_candidate_streak: int = 0
     identity_quarantine_until: float = 0.0
     detached_from_person_id: Optional[int] = None
+    keypoints_xy: Optional[np.ndarray] = None
+    keypoints_conf: Optional[np.ndarray] = None
+
+    # Channel-local temporal behavior state. The permanent review flag is also
+    # copied into PersonEntity once a global identity is available.
+    channel: int = -1
+    derived_pose: Optional[PoseDerivedPoints] = None
+    left_behavior: HandBehaviorState = field(default_factory=HandBehaviorState)
+    right_behavior: HandBehaviorState = field(default_factory=HandBehaviorState)
+    last_yaw_direction: int = 0
+    last_yaw_change_at: float = -1e9
+    last_head_scan_at: float = -1e9
+    yaw_change_times: deque[float] = field(default_factory=lambda: deque(maxlen=8))
+    behavior_flagged: bool = False
+    behavior_flagged_at: float = -1e9
+    behavior_reason: str = ""
+    behavior_score: int = 0
+    behavior_source_zone: str = ""
+    behavior_hand: str = ""
 
     def add_sample(
         self,
@@ -407,11 +608,83 @@ class LocalRecoveryEvent:
 
 
 @dataclass(frozen=True)
+class ReIDTask:
+    channel: int
+    local_id: int
+    frame_id: int
+    captured_at: float
+    quality: float
+    crop: np.ndarray
+
+
+@dataclass(frozen=True)
+class ReIDResult:
+    channel: int
+    local_id: int
+    frame_id: int
+    captured_at: float
+    quality: float
+    embedding: np.ndarray
+
+
+@dataclass(frozen=True)
+class AsyncReIDSnapshot:
+    queued: int
+    pending: int
+    completed: int
+    dropped: int
+    stale: int
+    last_batch_size: int
+    last_batch_ms: float
+
+
+@dataclass(frozen=True)
+class DetectorBatchTask:
+    worker_id: int
+    channels: tuple[int, ...]
+    packets: tuple[FramePacket, ...]
+    submitted_at: float
+
+
+@dataclass(frozen=True)
+class DetectorBatchResult:
+    worker_id: int
+    channels: tuple[int, ...]
+    packets: tuple[FramePacket, ...]
+    detections_by_channel: dict[int, list[Detection]]
+    detector_ms: float
+    finished_at: float
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class DetectorWorkerSnapshot:
+    worker_id: int
+    channels: tuple[int, ...]
+    ready: bool
+    busy: bool
+    failed: bool
+    completed_batches: int
+    completed_frames: int
+    last_batch_size: int
+    last_batch_ms: float
+    average_batch_ms: float
+    error_count: int
+
+
+@dataclass(frozen=True)
 class HandoverZone:
     channel: int
     name: str
     points: tuple[Point, Point, Point, Point]
     links: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class SourceZone:
+    channel: int
+    name: str
+    points: tuple[Point, Point, Point, Point]
 
 
 @dataclass
@@ -491,6 +764,12 @@ class PersonEntity:
     channels: set[int] = field(default_factory=set)
     aliases: set[int] = field(default_factory=set)
     observations: int = 0
+    behavior_flagged: bool = False
+    behavior_flagged_at: float = -1e9
+    behavior_reason: str = ""
+    behavior_score: int = 0
+    behavior_source_channel: Optional[int] = None
+    behavior_source_zone: str = ""
 
 
 @dataclass(frozen=True)
@@ -573,6 +852,13 @@ class ChannelSnapshot:
     confirmed_people: int
     inference_ms: float
     updated_at: float
+    pending_frames: int
+    dropped_frames: int
+    capture_fps: float
+    processed_fps: float
+    motion_score: float
+    motion_active: bool
+    scheduler_skipped_frames: int
 
 
 # =============================================================================
@@ -629,6 +915,184 @@ class TorchreidEmbedder:
                     )
                 output.extend(l2_normalize(row) for row in matrix)
         return output
+
+
+
+class AsyncReIDPipeline:
+    """Bounded asynchronous OSNet worker.
+
+    Only this worker calls Torchreid. The detector/tracker thread submits RGB
+    crops and later drains completed embeddings, so tracker and registry state
+    continue to have a single writer.
+    """
+
+    def __init__(
+        self,
+        embedder: TorchreidEmbedder,
+        task_queue_size: int = REID_TASK_QUEUE_SIZE,
+        result_queue_size: int = REID_RESULT_QUEUE_SIZE,
+        gather_seconds: float = REID_WORKER_GATHER_SECONDS,
+        result_max_age_seconds: float = REID_RESULT_MAX_AGE_SECONDS,
+    ) -> None:
+        self.embedder = embedder
+        self.task_queue: queue.Queue[ReIDTask] = queue.Queue(
+            maxsize=max(1, int(task_queue_size))
+        )
+        self.result_queue: queue.Queue[ReIDResult] = queue.Queue(
+            maxsize=max(1, int(result_queue_size))
+        )
+        self.gather_seconds = max(0.0, float(gather_seconds))
+        self.result_max_age_seconds = max(0.1, float(result_max_age_seconds))
+        self.pending_lock = threading.Lock()
+        self.pending_tracks: set[TrackKey] = set()
+        self.stats_lock = threading.Lock()
+        self.completed = 0
+        self.dropped = 0
+        self.stale = 0
+        self.last_batch_size = 0
+        self.last_batch_ms = 0.0
+        self.thread: Optional[threading.Thread] = None
+
+    def start(self, stop_event: threading.Event) -> None:
+        if self.thread is not None and self.thread.is_alive():
+            return
+        self.thread = threading.Thread(
+            target=self._worker,
+            args=(stop_event,),
+            name="AsyncOSNetWorker",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def join(self, timeout: float = 3.0) -> None:
+        if self.thread is not None:
+            self.thread.join(timeout=timeout)
+
+    def is_pending(self, track_key: TrackKey) -> bool:
+        with self.pending_lock:
+            return track_key in self.pending_tracks
+
+    def submit(self, task: ReIDTask) -> bool:
+        track_key = (task.channel, task.local_id)
+        with self.pending_lock:
+            if track_key in self.pending_tracks:
+                return False
+            self.pending_tracks.add(track_key)
+        try:
+            self.task_queue.put_nowait(task)
+            return True
+        except queue.Full:
+            with self.pending_lock:
+                self.pending_tracks.discard(track_key)
+            with self.stats_lock:
+                self.dropped += 1
+            return False
+
+    def _finish_pending(self, track_key: TrackKey) -> None:
+        with self.pending_lock:
+            self.pending_tracks.discard(track_key)
+
+    def _worker(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set() or not self.task_queue.empty():
+            try:
+                first = self.task_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            tasks = [first]
+            gather_deadline = perf_counter() + self.gather_seconds
+            while len(tasks) < self.embedder.batch_size:
+                remaining = gather_deadline - perf_counter()
+                if remaining <= 0.0:
+                    break
+                try:
+                    tasks.append(self.task_queue.get(timeout=remaining))
+                except queue.Empty:
+                    break
+
+            started = perf_counter()
+            try:
+                embeddings = self.embedder.extract([task.crop for task in tasks])
+            except Exception as error:
+                print(f"[ASYNC REID ERROR] {error}")
+                for task in tasks:
+                    self._finish_pending((task.channel, task.local_id))
+                    self.task_queue.task_done()
+                stop_event.wait(0.05)
+                continue
+
+            batch_ms = (perf_counter() - started) * 1000.0
+            for task, embedding in zip(tasks, embeddings):
+                result = ReIDResult(
+                    channel=task.channel,
+                    local_id=task.local_id,
+                    frame_id=task.frame_id,
+                    captured_at=task.captured_at,
+                    quality=task.quality,
+                    embedding=embedding,
+                )
+                try:
+                    self.result_queue.put_nowait(result)
+                except queue.Full:
+                    self._finish_pending((task.channel, task.local_id))
+                    with self.stats_lock:
+                        self.dropped += 1
+                self.task_queue.task_done()
+
+            with self.stats_lock:
+                self.last_batch_size = len(tasks)
+                self.last_batch_ms = batch_ms
+
+    def drain_results(
+        self,
+        trackers: dict[int, "LocalPersonTracker"],
+        now: float,
+        max_results: int = 512,
+    ) -> tuple[int, int]:
+        applied = 0
+        stale = 0
+        for _ in range(max_results):
+            try:
+                result = self.result_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            track_key = (result.channel, result.local_id)
+            self._finish_pending(track_key)
+            tracker = trackers.get(result.channel)
+            track = None if tracker is None else tracker.find_track(result.local_id)
+            too_old = now - result.captured_at > self.result_max_age_seconds
+            if track is None or too_old:
+                stale += 1
+            else:
+                track.add_sample(
+                    result.embedding,
+                    result.quality,
+                    result.captured_at,
+                    result.channel,
+                )
+                applied += 1
+            self.result_queue.task_done()
+
+        if applied or stale:
+            with self.stats_lock:
+                self.completed += applied
+                self.stale += stale
+        return applied, stale
+
+    def snapshot(self) -> AsyncReIDSnapshot:
+        with self.pending_lock:
+            pending = len(self.pending_tracks)
+        with self.stats_lock:
+            return AsyncReIDSnapshot(
+                queued=self.task_queue.qsize(),
+                pending=pending,
+                completed=self.completed,
+                dropped=self.dropped,
+                stale=self.stale,
+                last_batch_size=self.last_batch_size,
+                last_batch_ms=self.last_batch_ms,
+            )
 
 # =============================================================================
 # Zone configuration
@@ -777,19 +1241,147 @@ class HandoverZoneConfig:
             )
 
 
+
+class SourceZoneConfig:
+    """Channel-wise production/source polygons stored separately from handover zones."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.RLock()
+        self.version = 0
+        self.zones_by_channel: dict[int, tuple[SourceZone, ...]] = {
+            channel: tuple() for channel in CHANNELS
+        }
+        self.config_errors: tuple[str, ...] = tuple()
+        self.ensure_template()
+        self.reload()
+
+    def ensure_template(self) -> None:
+        if self.path.exists():
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"channels": {str(channel): [] for channel in CHANNELS}}
+        self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"[SOURCE ZONES] Created template: {self.path.resolve()}")
+
+    @staticmethod
+    def _parse_zone(channel: int, raw: object, index: int) -> SourceZone:
+        if not isinstance(raw, dict):
+            raise ValueError(f"ch{channel} source zone #{index} must be an object")
+        name = str(raw.get("name", f"source_{index + 1}")).strip()
+        raw_points = raw.get("points")
+        if not isinstance(raw_points, list) or len(raw_points) != 4:
+            raise ValueError(
+                f"ch{channel}/{name}: points must contain four [x,y] pairs"
+            )
+        points: list[Point] = []
+        for raw_point in raw_points:
+            if not isinstance(raw_point, list) or len(raw_point) != 2:
+                raise ValueError(
+                    f"ch{channel}/{name}: every point must be [x,y]"
+                )
+            x, y = float(raw_point[0]), float(raw_point[1])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError(
+                    f"ch{channel}/{name}: point {(x, y)} is outside [0,1]"
+                )
+            points.append((x, y))
+        contour = np.asarray(points, dtype=np.float32).reshape((-1, 1, 2))
+        if (
+            not cv2.isContourConvex(contour)
+            or abs(float(cv2.contourArea(contour))) < 1e-6
+        ):
+            raise ValueError(
+                f"ch{channel}/{name}: polygon must be convex and non-zero"
+            )
+        return SourceZone(
+            channel=channel,
+            name=name,
+            points=(points[0], points[1], points[2], points[3]),
+        )
+
+    def reload(self) -> None:
+        errors: list[str] = []
+        parsed: dict[int, list[SourceZone]] = {
+            channel: [] for channel in CHANNELS
+        }
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            channel_payload = payload.get("channels", payload)
+            if not isinstance(channel_payload, dict):
+                raise ValueError("top-level 'channels' must be an object")
+            for channel in CHANNELS:
+                raw_zones = channel_payload.get(str(channel), [])
+                if not isinstance(raw_zones, list):
+                    errors.append(f"ch{channel}: source zones must be a list")
+                    continue
+                names: set[str] = set()
+                for index, raw_zone in enumerate(raw_zones):
+                    try:
+                        zone = self._parse_zone(channel, raw_zone, index)
+                    except Exception as error:
+                        errors.append(str(error))
+                        continue
+                    if zone.name in names:
+                        errors.append(
+                            f"ch{channel}: duplicate source zone '{zone.name}'"
+                        )
+                        continue
+                    names.add(zone.name)
+                    parsed[channel].append(zone)
+        except Exception as error:
+            errors.append(f"Could not load {self.path}: {error}")
+
+        with self.lock:
+            self.zones_by_channel = {
+                channel: tuple(zones) for channel, zones in parsed.items()
+            }
+            self.config_errors = tuple(errors)
+            self.version += 1
+
+        print(
+            f"[SOURCE ZONES] loaded={sum(len(v) for v in parsed.values())} "
+            f"errors={len(errors)}"
+        )
+        for message in errors:
+            print(f"[SOURCE ZONE ERROR] {message}")
+
+    def zones_for_channel(self, channel: int) -> tuple[SourceZone, ...]:
+        with self.lock:
+            return self.zones_by_channel.get(channel, tuple())
+
+    def snapshot(
+        self,
+    ) -> tuple[int, dict[int, tuple[SourceZone, ...]], tuple[str, ...]]:
+        with self.lock:
+            return self.version, dict(self.zones_by_channel), self.config_errors
+
+
 # =============================================================================
 # Thread-safe camera state
 # =============================================================================
 
 
 class ChannelState:
-    def __init__(self, channel: int) -> None:
+    def __init__(self, channel: int, frame_queue_size: int = CAPTURE_FRAME_QUEUE_SIZE) -> None:
         self.channel = channel
         self.lock = threading.Lock()
         self.status = "Starting"
         self.frame_id = 0
         self.latest_frame: Optional[np.ndarray] = None
         self.latest_frame_at = 0.0
+        self.frame_queue: deque[FramePacket] = deque(
+            maxlen=max(1, int(frame_queue_size))
+        )
+        self.dropped_frames = 0
+        self.capture_timestamps: deque[float] = deque(maxlen=120)
+        self.processed_timestamps: deque[float] = deque(maxlen=120)
+        self.motion_preview: Optional[np.ndarray] = None
+        self.motion_score = 0.0
+        self.motion_active_until = 0.0
+        self.motion_frame_counter = 0
+        self.last_scheduled_at = -1e9
+        self.scheduler_skipped_frames = 0
         self.processed_frame_id = -1
         self.processed_frame: Optional[np.ndarray] = None
         self.visible_people = 0
@@ -797,27 +1389,113 @@ class ChannelState:
         self.inference_ms = 0.0
         self.updated_at = perf_counter()
 
+    @staticmethod
+    def _rate(timestamps: deque[float]) -> float:
+        if len(timestamps) < 2:
+            return 0.0
+        duration = timestamps[-1] - timestamps[0]
+        if duration <= 1e-6:
+            return 0.0
+        return float((len(timestamps) - 1) / duration)
+
     def set_status(self, status: str) -> None:
         with self.lock:
             self.status = status
             self.updated_at = perf_counter()
 
     def set_frame(self, frame: np.ndarray) -> None:
+        now = perf_counter()
+
+        # Motion analysis runs outside the state lock. The preview is tiny, and
+        # evaluating every MOTION_ANALYSIS_STRIDE-th frame is enough to wake the
+        # detector scheduler for fast movement without adding meaningful GPU
+        # work or holding the capture-state lock during OpenCV operations.
+        motion_preview: Optional[np.ndarray] = None
         with self.lock:
+            self.motion_frame_counter += 1
+            analyze_motion = (
+                self.motion_frame_counter % max(1, MOTION_ANALYSIS_STRIDE) == 0
+            )
+            previous_preview = self.motion_preview
+        if analyze_motion:
+            frame_height, frame_width = frame.shape[:2]
+            preview_width = min(MOTION_ANALYSIS_WIDTH, max(1, frame_width))
+            preview_height = max(
+                1, int(round(frame_height * preview_width / max(1, frame_width)))
+            )
+            motion_preview = cv2.resize(
+                frame,
+                (preview_width, preview_height),
+                interpolation=cv2.INTER_AREA,
+            )
+            motion_preview = cv2.cvtColor(motion_preview, cv2.COLOR_BGR2GRAY)
+            motion_preview = cv2.GaussianBlur(motion_preview, (5, 5), 0)
+
+        with self.lock:
+            if motion_preview is not None:
+                if previous_preview is not None and previous_preview.shape == motion_preview.shape:
+                    difference = cv2.absdiff(previous_preview, motion_preview)
+                    changed = difference >= MOTION_PIXEL_THRESHOLD
+                    raw_motion = float(np.count_nonzero(changed) / max(1, changed.size))
+                    self.motion_score = (
+                        MOTION_SCORE_ALPHA * raw_motion
+                        + (1.0 - MOTION_SCORE_ALPHA) * self.motion_score
+                    )
+                    if raw_motion >= MOTION_ACTIVE_RATIO:
+                        self.motion_active_until = max(
+                            self.motion_active_until,
+                            now + MOTION_ACTIVE_HOLD_SECONDS,
+                        )
+                else:
+                    self.motion_score = max(self.motion_score, MOTION_ACTIVE_RATIO)
+                    self.motion_active_until = now + MOTION_ACTIVE_HOLD_SECONDS
+                self.motion_preview = motion_preview
+
             self.frame_id += 1
             self.latest_frame = frame
-            self.latest_frame_at = perf_counter()
-            self.updated_at = self.latest_frame_at
-
-    def get_new_frame(self, last_frame_id: int) -> Optional[FramePacket]:
-        with self.lock:
-            if self.latest_frame is None or self.frame_id == last_frame_id:
-                return None
-            return FramePacket(
-                image=self.latest_frame.copy(),
-                frame_id=self.frame_id,
-                captured_at=self.latest_frame_at,
+            self.latest_frame_at = now
+            self.capture_timestamps.append(now)
+            if len(self.frame_queue) == self.frame_queue.maxlen:
+                # deque(maxlen=...) would silently discard the oldest packet;
+                # count that event so overload is visible in the UI.
+                self.dropped_frames += 1
+            self.frame_queue.append(
+                FramePacket(image=frame, frame_id=self.frame_id, captured_at=now)
             )
+            self.updated_at = now
+
+    def scheduling_info(self, now: float) -> tuple[int, float, bool, float, float]:
+        with self.lock:
+            return (
+                len(self.frame_queue),
+                self.motion_score,
+                now <= self.motion_active_until,
+                self.last_scheduled_at,
+                self.latest_frame_at,
+            )
+
+    def get_latest_frame(self, now: Optional[float] = None) -> Optional[FramePacket]:
+        with self.lock:
+            if not self.frame_queue:
+                return None
+            # Live analytics values freshness over processing an old backlog.
+            # Keep the newest packet and explicitly count scheduler-discarded
+            # packets separately from capture-queue overflow.
+            skipped = max(0, len(self.frame_queue) - 1)
+            packet = self.frame_queue[-1]
+            self.frame_queue.clear()
+            self.scheduler_skipped_frames += skipped
+            self.last_scheduled_at = perf_counter() if now is None else now
+            return packet
+
+    def get_next_frame(self) -> Optional[FramePacket]:
+        with self.lock:
+            if not self.frame_queue:
+                return None
+            # Frames returned by cv2.VideoCapture.read() are not mutated after
+            # publication, so transferring the array reference avoids a costly
+            # full-frame copy on every inference cycle.
+            return self.frame_queue.popleft()
 
     def set_processed(
         self,
@@ -827,6 +1505,7 @@ class ChannelState:
         confirmed_people: int,
         inference_ms: float,
     ) -> None:
+        now = perf_counter()
         with self.lock:
             if source_frame_id < self.processed_frame_id:
                 return
@@ -835,23 +1514,32 @@ class ChannelState:
             self.visible_people = visible_people
             self.confirmed_people = confirmed_people
             self.inference_ms = inference_ms
-            self.updated_at = perf_counter()
+            self.processed_timestamps.append(now)
+            self.updated_at = now
 
     def snapshot(self) -> ChannelSnapshot:
         with self.lock:
+            # The arrays are immutable after publication and replaced atomically,
+            # so references are sufficient for display and avoid ten large copies
+            # on every UI refresh.
             return ChannelSnapshot(
                 channel=self.channel,
                 status=self.status,
-                frame=None if self.latest_frame is None else self.latest_frame.copy(),
+                frame=self.latest_frame,
                 frame_id=self.frame_id,
-                processed_frame=(
-                    None if self.processed_frame is None else self.processed_frame.copy()
-                ),
+                processed_frame=self.processed_frame,
                 processed_frame_id=self.processed_frame_id,
                 visible_people=self.visible_people,
                 confirmed_people=self.confirmed_people,
                 inference_ms=self.inference_ms,
                 updated_at=self.updated_at,
+                pending_frames=len(self.frame_queue),
+                dropped_frames=self.dropped_frames,
+                capture_fps=self._rate(self.capture_timestamps),
+                processed_fps=self._rate(self.processed_timestamps),
+                motion_score=self.motion_score,
+                motion_active=perf_counter() <= self.motion_active_until,
+                scheduler_skipped_frames=self.scheduler_skipped_frames,
             )
 
 
@@ -1176,6 +1864,452 @@ def bbox_zone_overlap_fraction(
     return float(max(0.0, intersection_area) / box_area)
 
 
+
+def euclidean_distance(first: Point, second: Point) -> float:
+    return math.hypot(first[0] - second[0], first[1] - second[1])
+
+
+def point_to_segment_distance(
+    point: Point,
+    start: Point,
+    end: Point,
+) -> tuple[float, float]:
+    """Return distance and clamped projection fraction along start->end."""
+    vx, vy = end[0] - start[0], end[1] - start[1]
+    length_squared = vx * vx + vy * vy
+    if length_squared <= 1e-8:
+        return euclidean_distance(point, start), 0.0
+    fraction = (
+        (point[0] - start[0]) * vx + (point[1] - start[1]) * vy
+    ) / length_squared
+    fraction = float(np.clip(fraction, 0.0, 1.0))
+    projection = (start[0] + fraction * vx, start[1] + fraction * vy)
+    return euclidean_distance(point, projection), fraction
+
+
+def infer_pose_points(
+    keypoints_xy: Optional[np.ndarray],
+    keypoints_conf: Optional[np.ndarray],
+    box: Box,
+    threshold: float = POSE_KEYPOINT_THRESHOLD,
+) -> Optional[PoseDerivedPoints]:
+    """Infer behavior anchors from a COCO-17 skeleton.
+
+    Returned coordinates are channel-local image pixels. Missing anchors are
+    omitted rather than fabricated from unrelated joints.
+    """
+    if keypoints_xy is None or keypoints_conf is None:
+        return None
+    xy = np.asarray(keypoints_xy, dtype=np.float32)
+    confidence = np.asarray(keypoints_conf, dtype=np.float32).reshape(-1)
+    if xy.ndim != 2 or xy.shape[0] < 17 or xy.shape[1] < 2:
+        return None
+
+    def valid(index: int) -> bool:
+        if index >= len(confidence) or float(confidence[index]) < threshold:
+            return False
+        x, y = float(xy[index, 0]), float(xy[index, 1])
+        return math.isfinite(x) and math.isfinite(y)
+
+    def raw(index: int) -> Point:
+        return float(xy[index, 0]), float(xy[index, 1])
+
+    def midpoint(first: int, second: int) -> Optional[Point]:
+        if not (valid(first) and valid(second)):
+            return None
+        a, b = raw(first), raw(second)
+        return 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
+
+    x1, y1, x2, y2 = box
+    box_width = max(1.0, x2 - x1)
+    box_height = max(1.0, y2 - y1)
+    box_center_x = 0.5 * (x1 + x2)
+
+    shoulder_center = midpoint(5, 6)
+    hip_center = midpoint(11, 12)
+    if shoulder_center is None:
+        shoulder_center = (box_center_x, y1 + 0.28 * box_height)
+    if hip_center is None:
+        hip_center = (box_center_x, y1 + 0.58 * box_height)
+
+    torso_scale = euclidean_distance(shoulder_center, hip_center)
+    if torso_scale < 0.08 * box_height:
+        torso_scale = 0.30 * box_height
+    torso_scale = max(8.0, torso_scale)
+
+    points: dict[str, Point] = {
+        "shoulder_center": shoulder_center,
+        "hip_center": hip_center,
+        "torso_center": (
+            0.5 * (shoulder_center[0] + hip_center[0]),
+            0.5 * (shoulder_center[1] + hip_center[1]),
+        ),
+    }
+
+    raw_names = {
+        "nose": 0,
+        "left_ear": 3,
+        "right_ear": 4,
+        "left_shoulder": 5,
+        "right_shoulder": 6,
+        "left_elbow": 7,
+        "right_elbow": 8,
+        "left_wrist": 9,
+        "right_wrist": 10,
+        "left_hip": 11,
+        "right_hip": 12,
+        "left_knee": 13,
+        "right_knee": 14,
+        "left_ankle": 15,
+        "right_ankle": 16,
+    }
+    for name, index in raw_names.items():
+        if valid(index):
+            points[name] = raw(index)
+
+    for side, elbow_index, wrist_index in (
+        ("left", 7, 9),
+        ("right", 8, 10),
+    ):
+        if valid(wrist_index):
+            wrist = raw(wrist_index)
+            palm = wrist
+            if valid(elbow_index):
+                elbow = raw(elbow_index)
+                palm = (
+                    wrist[0] + PALM_EXTENSION_FOREARM * (wrist[0] - elbow[0]),
+                    wrist[1] + PALM_EXTENSION_FOREARM * (wrist[1] - elbow[1]),
+                )
+            points[f"{side}_palm"] = palm
+
+    for side, hip_index, knee_index in (
+        ("left", 11, 13),
+        ("right", 12, 14),
+    ):
+        if valid(hip_index):
+            hip = raw(hip_index)
+            pocket = hip
+            if valid(knee_index):
+                knee = raw(knee_index)
+                pocket = (
+                    hip[0] + POCKET_DOWN_LEG_FRACTION * (knee[0] - hip[0]),
+                    hip[1] + POCKET_DOWN_LEG_FRACTION * (knee[1] - hip[1]),
+                )
+            points[f"{side}_pocket"] = pocket
+
+    knee_center = midpoint(13, 14)
+    if knee_center is not None:
+        points["waistband"] = (
+            hip_center[0] + 0.10 * (knee_center[0] - hip_center[0]),
+            hip_center[1] + 0.10 * (knee_center[1] - hip_center[1]),
+        )
+    else:
+        points["waistband"] = (
+            hip_center[0],
+            hip_center[1] + 0.06 * box_height,
+        )
+
+    for side, shoulder_name, hip_name in (
+        ("left", "left_shoulder", "left_hip"),
+        ("right", "right_shoulder", "right_hip"),
+    ):
+        shoulder = points.get(shoulder_name)
+        hip = points.get(hip_name)
+        if shoulder is not None and hip is not None:
+            points[f"{side}_chest"] = (
+                0.70 * shoulder[0] + 0.30 * hip[0],
+                0.70 * shoulder[1] + 0.30 * hip[1],
+            )
+            points[f"{side}_armpit"] = (
+                0.64 * shoulder[0] + 0.36 * hip[0],
+                0.64 * shoulder[1] + 0.36 * hip[1],
+            )
+
+    nose = points.get("nose")
+    if nose is not None:
+        points["face"] = nose
+        points["collar"] = (
+            0.25 * nose[0] + 0.75 * shoulder_center[0],
+            0.25 * nose[1] + 0.75 * shoulder_center[1],
+        )
+    else:
+        points["collar"] = (
+            shoulder_center[0],
+            shoulder_center[1] + 0.08 * torso_scale,
+        )
+
+    for side, knee_name, ankle_name in (
+        ("left", "left_knee", "left_ankle"),
+        ("right", "right_knee", "right_ankle"),
+    ):
+        knee = points.get(knee_name)
+        ankle = points.get(ankle_name)
+        if knee is not None and ankle is not None:
+            points[f"{side}_boot"] = (
+                0.30 * knee[0] + 0.70 * ankle[0],
+                0.30 * knee[1] + 0.70 * ankle[1],
+            )
+        elif ankle is not None:
+            points[f"{side}_boot"] = ankle
+
+    yaw_proxy: Optional[float] = None
+    yaw_direction = 0
+    if valid(0) and valid(3) and valid(4):
+        left_ear, right_ear, nose_point = raw(3), raw(4), raw(0)
+        ear_center = (
+            0.5 * (left_ear[0] + right_ear[0]),
+            0.5 * (left_ear[1] + right_ear[1]),
+        )
+        ear_width = euclidean_distance(left_ear, right_ear)
+        if ear_width >= 3.0:
+            yaw_proxy = (nose_point[0] - ear_center[0]) / ear_width
+            if yaw_proxy <= -HEAD_YAW_DIRECTION_THRESHOLD:
+                yaw_direction = -1
+            elif yaw_proxy >= HEAD_YAW_DIRECTION_THRESHOLD:
+                yaw_direction = 1
+
+    return PoseDerivedPoints(
+        points=points,
+        torso_scale=torso_scale,
+        yaw_proxy=yaw_proxy,
+        yaw_direction=yaw_direction,
+    )
+
+
+def point_in_source_zone(
+    point: Point,
+    zone: SourceZone,
+    frame_width: int,
+    frame_height: int,
+) -> bool:
+    polygon = zone_polygon_pixels(zone, frame_width, frame_height)
+    return cv2.pointPolygonTest(
+        polygon.astype(np.float32),
+        (float(point[0]), float(point[1])),
+        False,
+    ) >= 0
+
+
+def source_zone_for_hand(
+    pose: PoseDerivedPoints,
+    side: str,
+    zones: tuple[SourceZone, ...],
+    frame_width: int,
+    frame_height: int,
+) -> Optional[str]:
+    candidate_points = [
+        pose.get(f"{side}_palm"),
+        pose.get(f"{side}_wrist"),
+    ]
+    for zone in zones:
+        for point in candidate_points:
+            if point is not None and point_in_source_zone(
+                point, zone, frame_width, frame_height
+            ):
+                return zone.name
+    return None
+
+
+def update_head_scan(track: LocalPersonTrack, pose: PoseDerivedPoints, now: float) -> None:
+    direction = pose.yaw_direction
+    if direction == 0:
+        return
+    previous = track.last_yaw_direction
+    if (
+        previous != 0
+        and direction != previous
+        and now - track.last_yaw_change_at
+        >= HEAD_YAW_CHANGE_MIN_INTERVAL_SECONDS
+    ):
+        track.last_yaw_change_at = now
+        track.last_head_scan_at = now
+        track.yaw_change_times.append(now)
+    track.last_yaw_direction = direction
+
+
+def nearest_concealment_target(
+    pose: PoseDerivedPoints,
+    side: str,
+) -> tuple[Optional[str], float, bool]:
+    """Return target, normalized distance, and whether it is cross-body/transfer-like."""
+    palm = pose.get(f"{side}_palm") or pose.get(f"{side}_wrist")
+    if palm is None:
+        return None, float("inf"), False
+    torso = max(1.0, pose.torso_scale)
+    candidates: list[tuple[float, str, bool]] = []
+
+    for target_name, threshold in CONCEALMENT_POINT_THRESHOLDS.items():
+        target = pose.get(target_name)
+        if target is None:
+            continue
+        normalized = euclidean_distance(palm, target) / torso
+        if normalized <= threshold:
+            cross_body = (
+                (side == "left" and target_name.startswith("right_"))
+                or (side == "right" and target_name.startswith("left_"))
+            )
+            candidates.append((normalized / threshold, target_name, cross_body))
+
+    opposite = "right" if side == "left" else "left"
+    opposite_elbow = pose.get(f"{opposite}_elbow")
+    opposite_wrist = pose.get(f"{opposite}_wrist")
+    if opposite_elbow is not None and opposite_wrist is not None:
+        distance, fraction = point_to_segment_distance(
+            palm, opposite_elbow, opposite_wrist
+        )
+        normalized = distance / torso
+        if normalized <= SLEEVE_SEGMENT_THRESHOLD and 0.12 <= fraction <= 0.92:
+            candidates.append(
+                (
+                    normalized / SLEEVE_SEGMENT_THRESHOLD,
+                    f"{opposite}_sleeve",
+                    True,
+                )
+            )
+
+    if not candidates:
+        return None, float("inf"), False
+    relative_distance, target_name, cross_body = min(candidates)
+    return target_name, relative_distance, cross_body
+
+
+def track_is_behavior_flagged(
+    track: LocalPersonTrack,
+    registry: "PersonRegistry",
+) -> bool:
+    if track.behavior_flagged:
+        return True
+    if track.global_id is None:
+        return False
+    person_id = registry.resolve(track.global_id)
+    entity = registry.entities.get(person_id)
+    return bool(entity is not None and entity.behavior_flagged)
+
+
+def update_track_behavior(
+    track: LocalPersonTrack,
+    channel: int,
+    source_zone_config: SourceZoneConfig,
+    frame_width: int,
+    frame_height: int,
+    now: float,
+    registry: "PersonRegistry",
+    event_logger: EventLogger,
+) -> None:
+    """Advance the source->concealment state machine for one local track."""
+    track.channel = channel
+    pose = track.derived_pose
+    if pose is None:
+        return
+
+    update_head_scan(track, pose, now)
+    if track_is_behavior_flagged(track, registry):
+        track.behavior_flagged = True
+        return
+
+    zones = source_zone_config.zones_for_channel(channel)
+    recent_head_scan = now - track.last_head_scan_at <= HEAD_SCAN_CONTEXT_SECONDS
+
+    for side, hand_state in (
+        ("left", track.left_behavior),
+        ("right", track.right_behavior),
+    ):
+        source_zone = source_zone_for_hand(
+            pose, side, zones, frame_width, frame_height
+        )
+        if source_zone is not None:
+            hand_state.source_contact_frames += 1
+            if hand_state.source_contact_frames >= SOURCE_CONTACT_MIN_FRAMES:
+                newly_armed = now > hand_state.source_armed_until
+                hand_state.source_zone_name = source_zone
+                hand_state.source_triggered_at = now
+                hand_state.source_armed_until = (
+                    now + SOURCE_TO_CONCEALMENT_TIMEOUT_SECONDS
+                )
+                hand_state.reset_concealment()
+                if newly_armed and UI_DEBUG_MODE:
+                    print(
+                        f"[BEHAVIOR ARM] ch{channel}/L{track.local_id} "
+                        f"hand={side} source={source_zone}"
+                    )
+            continue
+
+        hand_state.source_contact_frames = 0
+        if now > hand_state.source_armed_until:
+            hand_state.reset_concealment()
+            continue
+
+        target, relative_distance, cross_body = nearest_concealment_target(
+            pose, side
+        )
+        if target is None:
+            hand_state.reset_concealment()
+            continue
+
+        if target != hand_state.concealment_target:
+            hand_state.concealment_target = target
+            hand_state.concealment_entered_at = now
+            hand_state.concealment_hit_frames = 1
+        else:
+            hand_state.concealment_hit_frames += 1
+
+        dwell = max(0.0, now - hand_state.concealment_entered_at)
+        if (
+            dwell < CONCEALMENT_SHORT_DWELL_SECONDS
+            or hand_state.concealment_hit_frames < CONCEALMENT_MIN_HIT_FRAMES
+        ):
+            continue
+
+        # Source contact is the prerequisite. A long, stable concealment dwell
+        # confirms by itself. A shorter borderline dwell needs either a recent
+        # yaw reversal or stronger cross-body/sleeve geometry.
+        score = 2  # source contact
+        score += 2 if dwell >= CONCEALMENT_LONG_DWELL_SECONDS else 1
+        if recent_head_scan:
+            score += 1
+        if cross_body:
+            score += 1
+        hand_state.last_score = score
+        if score < CONCEALMENT_EVENT_MIN_SCORE:
+            continue
+
+        reason = (
+            f"source_to_{target};hand={side};source={hand_state.source_zone_name};"
+            f"dwell={dwell:.2f}s;head_scan={int(recent_head_scan)};"
+            f"cross_body={int(cross_body)};distance_ratio={relative_distance:.2f}"
+        )
+        track.behavior_flagged = True
+        track.behavior_flagged_at = now
+        track.behavior_reason = reason
+        track.behavior_score = score
+        track.behavior_source_zone = hand_state.source_zone_name
+        track.behavior_hand = side
+
+        person_id = (
+            None
+            if track.global_id is None
+            else registry.resolve(track.global_id)
+        )
+        if person_id is not None:
+            registry.mark_behavior_flag(
+                person_id=person_id,
+                channel=channel,
+                now=now,
+                reason=reason,
+                score=score,
+                source_zone=hand_state.source_zone_name,
+            )
+        event_logger.log(
+            "CONCEALMENT_REVIEW_FLAG",
+            person_id,
+            channel,
+            track.local_id,
+            confidence=track.confidence,
+            details=f"score={score} {reason}",
+        )
+        return
+
+
 # =============================================================================
 # Local tracker with Hungarian assignment and constant-velocity prediction
 # =============================================================================
@@ -1197,6 +2331,19 @@ class LocalPersonTracker:
         dt = min(max(0.0, now - track.last_seen_at), 2.5)
         return translate_box(track.box, track.velocity[0] * dt, track.velocity[1] * dt)
 
+    def _extrapolate_keypoints(
+        self,
+        detection: Detection,
+        now: float,
+    ) -> Optional[PoseDerivedPoints]:
+        del now
+        return infer_pose_points(
+            detection.keypoints_xy,
+            detection.keypoints_conf,
+            detection.box,
+        )
+
+
     def _update_track_from_detection(
         self,
         track: LocalPersonTrack,
@@ -1215,8 +2362,23 @@ class LocalPersonTracker:
             alpha * measured_velocity[0] + (1.0 - alpha) * track.velocity[0],
             alpha * measured_velocity[1] + (1.0 - alpha) * track.velocity[1],
         )
+
+
+        track.derived_pose = self._extrapolate_keypoints(detection, now)
+        track.channel = self.channel
+
         track.box = detection.box
         track.confidence = detection.confidence
+
+        
+            
+        if detection.keypoints_xy is not None:
+            track.keypoints_xy = detection.keypoints_xy.copy()
+            track.keypoints_conf = (
+                detection.keypoints_conf.copy()
+                if detection.keypoints_conf is not None
+                else None
+            )
         track.last_seen_at = now
         track.hits += 1
         track.misses = 0
@@ -1226,6 +2388,7 @@ class LocalPersonTracker:
             now,
             self.channel,
         )
+        detection.assigned_local_id = track.local_id
 
     def _match_score(
         self,
@@ -1542,13 +2705,26 @@ class LocalPersonTracker:
                 confidence=detection.confidence,
                 first_seen_at=now,
                 last_seen_at=now,
+                keypoints_xy=(
+                    detection.keypoints_xy.copy()
+                    if detection.keypoints_xy is not None
+                    else None
+                ),
+                keypoints_conf=(
+                    detection.keypoints_conf.copy()
+                    if detection.keypoints_conf is not None
+                    else None
+                ),
+                channel=self.channel,
             )
+            track.derived_pose = self._extrapolate_keypoints(detection, now)
             track.add_sample(
                 detection.embedding,
                 detection.quality,
                 now,
                 self.channel,
             )
+            detection.assigned_local_id = local_id
             self.tracks[local_id] = track
 
         newly_confirmed: list[LocalPersonTrack] = []
@@ -1562,6 +2738,15 @@ class LocalPersonTracker:
                 newly_confirmed.append(track)
 
         return newly_confirmed, ended_tracks, recovery_events
+
+    def find_track(self, local_id: int) -> Optional[LocalPersonTrack]:
+        track = self.tracks.get(local_id)
+        if track is not None:
+            return track
+        for retired in reversed(self.retired_tracks):
+            if retired.track.local_id == local_id:
+                return retired.track
+        return None
 
     def visible_tracks(self) -> list[LocalPersonTrack]:
         return [track for track in self.tracks.values() if track.misses == 0]
@@ -1613,6 +2798,30 @@ class PersonRegistry:
             if parent != person_id:
                 self.parent[person_id] = self.resolve(parent)
             return self.parent[person_id]
+
+    def mark_behavior_flag(
+        self,
+        person_id: int,
+        channel: int,
+        now: float,
+        reason: str,
+        score: int,
+        source_zone: str,
+    ) -> None:
+        with self.lock:
+            person_id = self.resolve(person_id)
+            entity = self.entities.get(person_id)
+            if entity is None:
+                return
+            entity.behavior_flagged = True
+            if entity.behavior_flagged_at < 0.0:
+                entity.behavior_flagged_at = now
+                entity.behavior_reason = reason
+                entity.behavior_score = score
+                entity.behavior_source_channel = channel
+                entity.behavior_source_zone = source_zone
+            else:
+                entity.behavior_score = max(entity.behavior_score, score)
 
     def _canonical_entities(self) -> list[PersonEntity]:
         return [
@@ -1823,6 +3032,20 @@ class PersonRegistry:
             entity.active_tracks[(channel, track.local_id)] = now
             entity.channels.add(channel)
             entity.last_seen_at = now
+            if track.behavior_flagged:
+                entity.behavior_flagged = True
+                if entity.behavior_flagged_at < 0.0:
+                    entity.behavior_flagged_at = track.behavior_flagged_at
+                    entity.behavior_reason = track.behavior_reason
+                    entity.behavior_score = track.behavior_score
+                    entity.behavior_source_channel = channel
+                    entity.behavior_source_zone = track.behavior_source_zone
+            elif entity.behavior_flagged:
+                track.behavior_flagged = True
+                track.behavior_flagged_at = entity.behavior_flagged_at
+                track.behavior_reason = entity.behavior_reason
+                track.behavior_score = entity.behavior_score
+                track.behavior_source_zone = entity.behavior_source_zone
         return person_id
 
     def _identity_assignment(
@@ -2888,6 +4111,30 @@ class PersonRegistry:
             canonical.aliases.update(absorbed.aliases)
             canonical.last_seen_at = max(canonical.last_seen_at, absorbed.last_seen_at, now)
             canonical.observations += absorbed.observations
+            if absorbed.behavior_flagged:
+                canonical.behavior_flagged = True
+                if (
+                    canonical.behavior_flagged_at < 0.0
+                    or (
+                        absorbed.behavior_flagged_at >= 0.0
+                        and absorbed.behavior_flagged_at
+                        < canonical.behavior_flagged_at
+                    )
+                ):
+                    canonical.behavior_flagged_at = absorbed.behavior_flagged_at
+                    canonical.behavior_reason = absorbed.behavior_reason
+                    canonical.behavior_score = absorbed.behavior_score
+                    canonical.behavior_source_channel = (
+                        absorbed.behavior_source_channel
+                    )
+                    canonical.behavior_source_zone = (
+                        absorbed.behavior_source_zone
+                    )
+                else:
+                    canonical.behavior_score = max(
+                        canonical.behavior_score,
+                        absorbed.behavior_score,
+                    )
             if absorbed.state == "confirmed":
                 canonical.state = "confirmed"
             canonical.provisional_until = max(
@@ -3345,18 +4592,46 @@ def capture_worker(
 # =============================================================================
 
 
-def parse_person_detections(
+def parse_pose_person_detections(
     result: object,
     new_track_confidence: float,
 ) -> list[Detection]:
+    """Convert YOLO Pose person boxes into the existing ReID detections.
+
+    Ultralytics pose results contain both ``boxes`` and ``keypoints``.  The box
+    used here is the person box predicted by the pose model itself; it is not a
+    box returned by a separate object-detection model and it is deliberately
+    not reconstructed from the visible joints.  A keypoint envelope becomes
+    too tight whenever ankles, wrists, or other joints are occluded, which
+    would remove useful clothing/body pixels from the OSNet crop.
+    """
     boxes = getattr(result, "boxes", None)
-    if boxes is None or len(boxes) == 0:
+    keypoints = getattr(result, "keypoints", None)
+    if boxes is None or keypoints is None or len(boxes) == 0:
         return []
+
     xyxy = boxes.xyxy.detach().cpu().numpy()
     confidences = boxes.conf.detach().cpu().numpy()
     classes = boxes.cls.detach().cpu().numpy().astype(int)
+
+    # A valid pose result should have one keypoint row per person box. Refuse a
+    # malformed/mismatched result rather than associating the wrong pose box
+    # with a local trajectory and subsequently contaminating ReID memory.
+    keypoint_xy = getattr(keypoints, "xy", None)
+    if keypoint_xy is None or int(keypoint_xy.shape[0]) != int(xyxy.shape[0]):
+        return []
+
+    keypoint_xy = keypoints.xy.detach().cpu().numpy()
+    keypoint_conf_tensor = getattr(keypoints, "conf", None)
+    if keypoint_conf_tensor is None:
+        keypoint_conf = np.ones(keypoint_xy.shape[:2], dtype=np.float32)
+    else:
+        keypoint_conf = keypoint_conf_tensor.detach().cpu().numpy()
+
     detections: list[Detection] = []
-    for raw_box, confidence, class_id in zip(xyxy, confidences, classes):
+    for index, (raw_box, confidence, class_id) in enumerate(
+        zip(xyxy, confidences, classes)
+    ):
         if int(class_id) != PERSON_CLASS_ID:
             continue
         box: Box = tuple(float(value) for value in raw_box)  # type: ignore
@@ -3366,25 +4641,74 @@ def parse_person_detections(
                 box=box,
                 confidence=confidence_value,
                 can_start_new_track=confidence_value >= new_track_confidence,
+                keypoints_xy=np.asarray(keypoint_xy[index], dtype=np.float32),
+                keypoints_conf=np.asarray(keypoint_conf[index], dtype=np.float32),
             )
         )
     return suppress_duplicate_people(detections)
 
 
+def detection_needs_reid_refresh(
+    detection: Detection,
+    tracker: LocalPersonTracker,
+    frame_width: int,
+    frame_height: int,
+    now: float,
+    refresh_seconds: float,
+) -> bool:
+    """Return False only for an easy, recently embedded geometry match.
+
+    New, ambiguous, missed, or fast-moving detections still receive an OSNet
+    embedding. This saves ReID work on stable trajectories without weakening
+    recovery where appearance evidence is actually useful.
+    """
+    for track in tracker.tracks.values():
+        if track.sample_count == 0:
+            continue
+        if now - track.last_sample_at >= refresh_seconds:
+            continue
+        predicted = tracker._predicted_box(track, now)
+        iou = box_iou(predicted, detection.box)
+        center_distance = normalized_center_distance(
+            predicted, detection.box, frame_width, frame_height
+        )
+        if iou >= REID_REUSE_MIN_IOU:
+            return False
+        if track.misses == 0 and center_distance <= REID_REUSE_MAX_CENTER_DISTANCE:
+            return False
+    return True
+
+
 def assign_batch_reid_embeddings(
     packets_by_channel: dict[int, FramePacket],
     detections_by_channel: dict[int, list[Detection]],
+    trackers: dict[int, LocalPersonTracker],
     embedder: TorchreidEmbedder,
-) -> int:
+    now: float,
+    refresh_seconds: float,
+) -> tuple[int, int]:
     crops: list[np.ndarray] = []
     references: list[tuple[int, int]] = []
+    reused_count = 0
 
     for channel, detections in detections_by_channel.items():
         frame = packets_by_channel[channel].image
+        frame_height, frame_width = frame.shape[:2]
         all_boxes = [detection.box for detection in detections]
+        tracker = trackers[channel]
         for index, detection in enumerate(detections):
             detection.quality = detection_quality(frame, detection, all_boxes)
             if detection.quality < REID_MIN_EXTRACTION_QUALITY:
+                continue
+            if not detection_needs_reid_refresh(
+                detection,
+                tracker,
+                frame_width,
+                frame_height,
+                now,
+                refresh_seconds,
+            ):
+                reused_count += 1
                 continue
             crop = extract_reid_crop(frame, detection.box)
             if crop is None:
@@ -3395,7 +4719,7 @@ def assign_batch_reid_embeddings(
     embeddings = embedder.extract(crops)
     for (channel, index), embedding in zip(references, embeddings):
         detections_by_channel[channel][index].embedding = embedding
-    return len(embeddings)
+    return len(embeddings), reused_count
 
 
 def person_color(person_id: Optional[int]) -> tuple[int, int, int]:
@@ -3439,6 +4763,152 @@ def draw_handover_zones(
         )
 
 
+
+def draw_source_zones(
+    frame: np.ndarray,
+    channel: int,
+    source_zone_config: SourceZoneConfig,
+) -> None:
+    """Source zones are always rendered, independently of UI_DEBUG_MODE."""
+    frame_height, frame_width = frame.shape[:2]
+    for zone in source_zone_config.zones_for_channel(channel):
+        polygon = zone_polygon_pixels(
+            zone, frame_width, frame_height
+        ).astype(np.int32)
+        color = (255, 80, 255)
+        cv2.polylines(frame, [polygon], True, color, 3, cv2.LINE_AA)
+        anchor = tuple(int(value) for value in polygon[0])
+        cv2.putText(
+            frame,
+            f"SOURCE:{zone.name}",
+            (anchor[0] + 4, max(18, anchor[1] + 18)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+
+
+def draw_inferred_pose_points(
+    frame: np.ndarray,
+    track: LocalPersonTrack,
+) -> None:
+    if not UI_DEBUG_MODE or track.derived_pose is None:
+        return
+    point_colors = {
+        "left_palm": (0, 255, 255),
+        "right_palm": (0, 255, 255),
+        "left_pocket": (255, 180, 0),
+        "right_pocket": (255, 180, 0),
+        "waistband": (255, 180, 0),
+        "left_chest": (200, 100, 255),
+        "right_chest": (200, 100, 255),
+        "collar": (200, 100, 255),
+        "left_armpit": (160, 160, 255),
+        "right_armpit": (160, 160, 255),
+        "left_boot": (100, 255, 180),
+        "right_boot": (100, 255, 180),
+    }
+    for name, color in point_colors.items():
+        point = track.derived_pose.get(name)
+        if point is None:
+            continue
+        pixel = (int(round(point[0])), int(round(point[1])))
+        cv2.circle(frame, pixel, 5, color, -1, cv2.LINE_AA)
+        cv2.putText(
+            frame,
+            name,
+            (pixel[0] + 6, pixel[1] - 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.34,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+
+def _valid_keypoint(
+    xy: np.ndarray,
+    confidence: np.ndarray,
+    index: int,
+    threshold: float,
+    frame_width: int,
+    frame_height: int,
+) -> bool:
+    if index >= len(xy) or index >= len(confidence):
+        return False
+    if float(confidence[index]) < threshold:
+        return False
+    x, y = float(xy[index, 0]), float(xy[index, 1])
+    return (
+        math.isfinite(x)
+        and math.isfinite(y)
+        and 0.0 <= x < frame_width
+        and 0.0 <= y < frame_height
+    )
+
+
+def draw_track_pose_skeleton(
+    frame: np.ndarray,
+    track: LocalPersonTrack,
+    keypoint_threshold: float = POSE_KEYPOINT_THRESHOLD,
+    color: tuple[int, int, int] = (0, 220, 255),
+) -> None:
+    if track.keypoints_xy is None or track.keypoints_conf is None:
+        return
+    xy = track.keypoints_xy
+    confidence = track.keypoints_conf
+    frame_height, frame_width = frame.shape[:2]
+
+    for start_index, end_index in COCO_SKELETON:
+        if not _valid_keypoint(
+            xy, confidence, start_index, keypoint_threshold, frame_width, frame_height
+        ):
+            continue
+        if not _valid_keypoint(
+            xy, confidence, end_index, keypoint_threshold, frame_width, frame_height
+        ):
+            continue
+        start = (
+            int(round(float(xy[start_index, 0]))),
+            int(round(float(xy[start_index, 1]))),
+        )
+        end = (
+            int(round(float(xy[end_index, 0]))),
+            int(round(float(xy[end_index, 1]))),
+        )
+        cv2.line(frame, start, end, color, 3 if color == (0, 0, 255) else 2, cv2.LINE_AA)
+
+    for keypoint_index in range(min(len(xy), len(confidence))):
+        if not _valid_keypoint(
+            xy,
+            confidence,
+            keypoint_index,
+            keypoint_threshold,
+            frame_width,
+            frame_height,
+        ):
+            continue
+        point = (
+            int(round(float(xy[keypoint_index, 0]))),
+            int(round(float(xy[keypoint_index, 1]))),
+        )
+        cv2.circle(frame, point, 3, color if color == (0, 0, 255) else (0, 255, 0), -1, cv2.LINE_AA)
+        if DRAW_POSE_KEYPOINT_INDEXES:
+            label_pos = (point[0] + 4, point[1] - 4)
+            cv2.putText(
+                frame,
+                str(keypoint_index),
+                label_pos,
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+
 def draw_channel_result(
     frame: np.ndarray,
     channel: int,
@@ -3446,61 +4916,101 @@ def draw_channel_result(
     registry: PersonRegistry,
     zone_config: HandoverZoneConfig,
     inference_ms: float,
+    source_zone_config: Optional[SourceZoneConfig] = None,
 ) -> np.ndarray:
     display = frame.copy()
     draw_handover_zones(display, channel, zone_config)
+    if source_zone_config is not None:
+        draw_source_zones(display, channel, source_zone_config)
 
     for track in tracker.visible_tracks():
         x1, y1, x2, y2 = (int(round(value)) for value in track.box)
-        person_id = None if track.global_id is None else registry.resolve(track.global_id)
-        color = person_color(person_id)
-        cv2.rectangle(display, (x1, y1), (x2, y2), color, 2 if track.confirmed else 1)
+        person_id = (
+            None if track.global_id is None else registry.resolve(track.global_id)
+        )
+        flagged = track_is_behavior_flagged(track, registry)
+        color = (0, 0, 255) if flagged else person_color(person_id)
+
+        if DRAW_POSE_SKELETON:
+            draw_track_pose_skeleton(display, track, color=color)
+        draw_inferred_pose_points(display, track)
+
+        cv2.rectangle(
+            display,
+            (x1, y1),
+            (x2, y2),
+            color,
+            3 if flagged else (2 if track.confirmed else 1),
+        )
 
         if person_id is None:
-            person_text = "P?"
-            entity_state = track.assignment_state
+            person_text = f"P?/L{track.local_id}"
         else:
-            entity = registry.entities.get(person_id)
             person_text = f"P{person_id}"
-            entity_state = "?" if entity is None else entity.state
-        zones = ",".join(sorted(track.inside_zone_names))
-        quarantine_text = (
-            " Q" if perf_counter() < track.identity_quarantine_until else ""
-        )
-        commit_text = " C" if track.assignment_committed else ""
-        label = (
-            f"{person_text}/L{track.local_id} {entity_state} "
-            f"h={track.hits} n={track.sample_count} q={track.mean_quality:.2f}"
-            f"{commit_text}{quarantine_text}"
-        )
-        cv2.putText(
-            display,
-            label,
-            (x1, max(18, y1 - 22)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.47,
-            color,
-            2,
-            cv2.LINE_AA,
-        )
-        score_text = (
-            f"best={track.assignment_best:.2f} second={track.assignment_second:.2f} "
-            f"margin={track.assignment_margin:.2f}"
-        )
-        if zones:
-            score_text += f" Z:{zones}"
-        cv2.putText(
-            display,
-            score_text,
-            (x1, max(18, y1 - 5)),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.42,
-            color,
-            1,
-            cv2.LINE_AA,
-        )
 
-    confirmed_visible = sum(track.confirmed for track in tracker.visible_tracks())
+        if UI_DEBUG_MODE:
+            if person_id is None:
+                entity_state = track.assignment_state
+            else:
+                entity = registry.entities.get(person_id)
+                entity_state = "?" if entity is None else entity.state
+            quarantine_text = (
+                " Q" if perf_counter() < track.identity_quarantine_until else ""
+            )
+            commit_text = " C" if track.assignment_committed else ""
+            label = (
+                f"{person_text} {entity_state} h={track.hits} "
+                f"n={track.sample_count} q={track.mean_quality:.2f}"
+                f"{commit_text}{quarantine_text}"
+            )
+            score_text = (
+                f"best={track.assignment_best:.2f} "
+                f"second={track.assignment_second:.2f} "
+                f"margin={track.assignment_margin:.2f}"
+            )
+            zones = ",".join(sorted(track.inside_zone_names))
+            if zones:
+                score_text += f" Z:{zones}"
+            if track.derived_pose is not None:
+                score_text += (
+                    f" yaw={track.derived_pose.yaw_proxy}"
+                    f" scan={now_or_never(track.last_head_scan_at):.1f}"
+                )
+            cv2.putText(
+                display,
+                label,
+                (x1, max(26, y1 - 30)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.58,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                display,
+                score_text,
+                (x1, max(18, y1 - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+        else:
+            cv2.putText(
+                display,
+                person_text,
+                (x1, max(18, y1 - 7)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+
+    confirmed_visible = sum(
+        track.confirmed for track in tracker.visible_tracks()
+    )
     cv2.rectangle(display, (0, 0), (display.shape[1], 36), (0, 0, 0), -1)
     cv2.putText(
         display,
@@ -3515,7 +5025,13 @@ def draw_channel_result(
     return display
 
 
-def inference_worker(
+def now_or_never(timestamp: float) -> float:
+    if timestamp < 0.0:
+        return -1.0
+    return max(0.0, perf_counter() - timestamp)
+
+
+def _legacy_serial_inference_worker(
     channel_states: dict[int, ChannelState],
     stop_event: threading.Event,
     detector: YOLO,
@@ -3528,8 +5044,11 @@ def inference_worker(
     image_size: int,
     new_track_confidence: float,
     detector_low_confidence: float,
+    detector_batch_size: int,
+    batch_gather_seconds: float,
+    reid_refresh_seconds: float,
 ) -> None:
-    last_processed_ids = {channel: -1 for channel in CHANNELS}
+    round_robin_cursor = 0
     predict_arguments = {
         "conf": detector_low_confidence,
         "imgsz": image_size,
@@ -3543,35 +5062,43 @@ def inference_worker(
     while not stop_event.is_set():
         batch_channels: list[int] = []
         batch_packets: list[FramePacket] = []
-        for channel in CHANNELS:
-            packet = channel_states[channel].get_new_frame(last_processed_ids[channel])
-            if packet is not None:
+        gather_deadline = perf_counter() + batch_gather_seconds
+
+        # Fair round-robin scheduling: take at most one queued frame from each
+        # channel per detector call, then rotate the starting channel. This
+        # avoids ten-camera mega-batches delaying every view and prevents a busy
+        # channel from starving the others.
+        while len(batch_packets) < detector_batch_size:
+            added = False
+            ordered_channels = (
+                CHANNELS[round_robin_cursor:] + CHANNELS[:round_robin_cursor]
+            )
+            selected_last_index: Optional[int] = None
+            for channel in ordered_channels:
+                if channel in batch_channels:
+                    continue
+                packet = channel_states[channel].get_next_frame()
+                if packet is None:
+                    continue
                 batch_channels.append(channel)
                 batch_packets.append(packet)
-        if not batch_packets:
-            stop_event.wait(0.005)
-            continue
+                selected_last_index = CHANNELS.index(channel)
+                added = True
+                if len(batch_packets) >= detector_batch_size:
+                    break
 
-        # Briefly gather slower channels into the same detector call. This uses
-        # the available VRAM for a larger, more efficient multi-camera batch.
-        if len(batch_channels) < len(CHANNELS):
-            gather_deadline = perf_counter() + INFERENCE_BATCH_GATHER_SECONDS
-            collected = set(batch_channels)
-            while perf_counter() < gather_deadline and len(collected) < len(CHANNELS):
-                added = False
-                for channel in CHANNELS:
-                    if channel in collected:
-                        continue
-                    packet = channel_states[channel].get_new_frame(
-                        last_processed_ids[channel]
-                    )
-                    if packet is not None:
-                        batch_channels.append(channel)
-                        batch_packets.append(packet)
-                        collected.add(channel)
-                        added = True
-                if not added:
-                    stop_event.wait(0.001)
+            if selected_last_index is not None:
+                round_robin_cursor = (selected_last_index + 1) % len(CHANNELS)
+            if len(batch_packets) >= detector_batch_size:
+                break
+            if perf_counter() >= gather_deadline:
+                break
+            if not added:
+                stop_event.wait(0.0005)
+
+        if not batch_packets:
+            stop_event.wait(0.001)
+            continue
 
         inference_start = perf_counter()
         images = [packet.image for packet in batch_packets]
@@ -3588,14 +5115,18 @@ def inference_worker(
             for channel, packet in zip(batch_channels, batch_packets)
         }
         detections_by_channel = {
-            channel: parse_person_detections(result, new_track_confidence)
+            channel: parse_pose_person_detections(result, new_track_confidence)
             for channel, result in zip(batch_channels, results)
         }
+        reid_now = perf_counter()
         try:
-            embedded_count = assign_batch_reid_embeddings(
+            embedded_count, reused_reid_count = assign_batch_reid_embeddings(
                 packets_by_channel,
                 detections_by_channel,
+                trackers,
                 embedder,
+                reid_now,
+                reid_refresh_seconds,
             )
         except Exception as error:
             print(f"[REID ERROR] {error}")
@@ -3612,7 +5143,6 @@ def inference_worker(
         # decisions. Identity memory is intentionally not updated yet.
         for channel in batch_channels:
             packet = packets_by_channel[channel]
-            last_processed_ids[channel] = packet.frame_id
             frame_height, frame_width = packet.image.shape[:2]
             frame_sizes[channel] = (frame_width, frame_height)
             tracker = trackers[channel]
@@ -3814,7 +5344,7 @@ def inference_worker(
             )
             cv2.putText(
                 annotated,
-                f"ReID crops: {embedded_count} | cosine + staged banks",
+                f"ReID new: {embedded_count} reused: {reused_reid_count} | queued low-latency",
                 (10, 58),
                 cv2.FONT_HERSHEY_SIMPLEX,
                 0.48,
@@ -3829,6 +5359,1208 @@ def inference_worker(
                 len(tracker.confirmed_tracks()),
                 inference_ms,
             )
+
+
+
+def normalized_track_speed(
+    track: LocalPersonTrack,
+    frame_width: int,
+    frame_height: int,
+) -> float:
+    diagonal = max(1.0, math.hypot(frame_width, frame_height))
+    return math.hypot(track.velocity[0], track.velocity[1]) / diagonal
+
+
+def reid_refresh_interval_for_track(
+    track: LocalPersonTrack,
+    frame_width: int,
+    frame_height: int,
+    assigned_refresh_seconds: float,
+) -> float:
+    if track.sample_count == 0 or track.global_id is None:
+        return REID_UNASSIGNED_REFRESH_SECONDS
+    if track.assignment_state in {
+        "ambiguous",
+        "ambiguous_timeout",
+        "collecting",
+        "collecting_low_quality",
+        "detached_quarantine",
+        "duplicate_suppressed",
+        "same_camera_reacquired",
+    }:
+        return REID_AMBIGUOUS_REFRESH_SECONDS
+    if (
+        normalized_track_speed(track, frame_width, frame_height)
+        >= REID_FAST_MOTION_NORMALIZED_SPEED
+    ):
+        return REID_FAST_MOTION_REFRESH_SECONDS
+    return assigned_refresh_seconds
+
+
+def submit_reid_tasks_for_channel(
+    packet: FramePacket,
+    channel: int,
+    detections: list[Detection],
+    tracker: LocalPersonTracker,
+    reid_pipeline: AsyncReIDPipeline,
+    now: float,
+    assigned_refresh_seconds: float,
+) -> tuple[int, int, int]:
+    """Submit only identity-useful crops; never wait for OSNet here."""
+    frame = packet.image
+    frame_height, frame_width = frame.shape[:2]
+    all_boxes = [detection.box for detection in detections]
+    submitted = 0
+    reused = 0
+    rejected = 0
+
+    for detection in detections:
+        detection.quality = detection_quality(frame, detection, all_boxes)
+        local_id = detection.assigned_local_id
+        if local_id is None or detection.quality < REID_MIN_EXTRACTION_QUALITY:
+            rejected += 1
+            continue
+        track = tracker.find_track(local_id)
+        if track is None:
+            rejected += 1
+            continue
+        track_key = (channel, local_id)
+        refresh_interval = reid_refresh_interval_for_track(
+            track,
+            frame_width,
+            frame_height,
+            assigned_refresh_seconds,
+        )
+        if now - track.last_sample_at < refresh_interval:
+            reused += 1
+            continue
+        if reid_pipeline.is_pending(track_key):
+            reused += 1
+            continue
+        crop = extract_reid_crop(frame, detection.box)
+        if crop is None:
+            rejected += 1
+            continue
+        if reid_pipeline.submit(
+            ReIDTask(
+                channel=channel,
+                local_id=local_id,
+                frame_id=packet.frame_id,
+                captured_at=packet.captured_at,
+                quality=detection.quality,
+                crop=crop,
+            )
+        ):
+            submitted += 1
+        else:
+            rejected += 1
+    return submitted, reused, rejected
+
+
+def select_motion_priority_batch(
+    channel_states: dict[int, ChannelState],
+    trackers: dict[int, LocalPersonTracker],
+    detector_batch_size: int,
+    now: float,
+    idle_scan_interval_seconds: float,
+    tracked_idle_scan_interval_seconds: float,
+    active_min_interval_seconds: float,
+    candidate_channels: Optional[list[int]] = None,
+) -> list[tuple[int, FramePacket]]:
+    candidates: list[tuple[float, int]] = []
+    scheduling_channels = CHANNELS if candidate_channels is None else candidate_channels
+    for channel in scheduling_channels:
+        pending, motion_score, motion_active, last_scheduled, latest_at = (
+            channel_states[channel].scheduling_info(now)
+        )
+        if pending <= 0:
+            continue
+        tracker = trackers[channel]
+        has_live_track = bool(tracker.tracks)
+        elapsed = now - last_scheduled
+        if motion_active:
+            minimum_interval = active_min_interval_seconds
+        elif has_live_track:
+            minimum_interval = tracked_idle_scan_interval_seconds
+        else:
+            minimum_interval = idle_scan_interval_seconds
+        if elapsed < minimum_interval:
+            continue
+
+        # Tracked cameras rank first so a seated person remains continuously
+        # observed. Motion wakes an otherwise idle camera. The elapsed and
+        # frame-age terms preserve fairness and prevent starvation.
+        priority = elapsed
+        if has_live_track:
+            priority += TRACK_PRIORITY_BONUS
+        if motion_active:
+            priority += MOTION_PRIORITY_BONUS
+        priority += 1000.0 * motion_score
+        priority += max(0.0, now - latest_at)
+        candidates.append((priority, channel))
+
+    candidates.sort(reverse=True)
+    selected: list[tuple[int, FramePacket]] = []
+    for _priority, channel in candidates[:detector_batch_size]:
+        packet = channel_states[channel].get_latest_frame(now)
+        if packet is not None:
+            selected.append((channel, packet))
+    return selected
+
+
+def _single_detector_inference_worker(
+    channel_states: dict[int, ChannelState],
+    stop_event: threading.Event,
+    detector: YOLO,
+    reid_pipeline: AsyncReIDPipeline,
+    trackers: dict[int, LocalPersonTracker],
+    registry: PersonRegistry,
+    cross_matcher: CrossCameraMatcher,
+    zone_config: HandoverZoneConfig,
+    event_logger: EventLogger,
+    image_size: int,
+    new_track_confidence: float,
+    detector_low_confidence: float,
+    detector_batch_size: int,
+    batch_gather_seconds: float,
+    idle_scan_interval_seconds: float,
+    tracked_idle_scan_interval_seconds: float,
+    active_min_interval_seconds: float,
+    assigned_reid_refresh_seconds: float,
+) -> None:
+    predict_arguments = {
+        "conf": detector_low_confidence,
+        "imgsz": image_size,
+        "device": DEVICE,
+        "half": USE_HALF,
+        "max_det": MAX_DETECTIONS_PER_CAMERA,
+        "classes": [PERSON_CLASS_ID],
+        "verbose": False,
+    }
+
+    while not stop_event.is_set():
+        loop_now = perf_counter()
+        reid_pipeline.drain_results(trackers, loop_now)
+        selected = select_motion_priority_batch(
+            channel_states,
+            trackers,
+            detector_batch_size,
+            loop_now,
+            idle_scan_interval_seconds,
+            tracked_idle_scan_interval_seconds,
+            active_min_interval_seconds,
+        )
+
+        # Give newly arriving active frames a very short chance to join the GPU
+        # batch. We never wait for idle cameras merely to fill the batch.
+        gather_deadline = perf_counter() + batch_gather_seconds
+        already_selected = {channel for channel, _packet in selected}
+        while len(selected) < detector_batch_size and perf_counter() < gather_deadline:
+            extra = select_motion_priority_batch(
+                channel_states,
+                trackers,
+                detector_batch_size - len(selected),
+                perf_counter(),
+                idle_scan_interval_seconds,
+                tracked_idle_scan_interval_seconds,
+                active_min_interval_seconds,
+            )
+            for channel, packet in extra:
+                if channel in already_selected:
+                    continue
+                already_selected.add(channel)
+                selected.append((channel, packet))
+                if len(selected) >= detector_batch_size:
+                    break
+            if len(selected) < detector_batch_size:
+                stop_event.wait(0.0005)
+
+        if not selected:
+            stop_event.wait(0.001)
+            continue
+
+        batch_channels = [channel for channel, _packet in selected]
+        batch_packets = [packet for _channel, packet in selected]
+        inference_start = perf_counter()
+        images = [packet.image for packet in batch_packets]
+        try:
+            with torch.inference_mode():
+                results = detector.predict(source=images, **predict_arguments)
+        except Exception as error:
+            print(f"[DETECTOR ERROR] {error}")
+            stop_event.wait(0.05)
+            continue
+
+        detector_ms = (perf_counter() - inference_start) * 1000.0
+        packets_by_channel = {
+            channel: packet
+            for channel, packet in zip(batch_channels, batch_packets)
+        }
+        detections_by_channel = {
+            channel: parse_pose_person_detections(result, new_track_confidence)
+            for channel, result in zip(batch_channels, results)
+        }
+        now = perf_counter()
+        frame_sizes: dict[int, tuple[int, int]] = {}
+        tracks_for_memory_update: list[tuple[int, LocalPersonTrack]] = []
+        total_reid_submitted = 0
+        total_reid_reused = 0
+        total_reid_rejected = 0
+
+        # Stage 1: update every local tracker and make provisional assignment
+        # decisions. Identity memory is intentionally not updated yet.
+        for channel in batch_channels:
+            packet = packets_by_channel[channel]
+            frame_height, frame_width = packet.image.shape[:2]
+            frame_sizes[channel] = (frame_width, frame_height)
+            tracker = trackers[channel]
+            _, ended_tracks, recovery_events = tracker.update(
+                detections_by_channel[channel],
+                frame_width,
+                frame_height,
+                now,
+            )
+
+            submitted, reused, rejected = submit_reid_tasks_for_channel(
+                packet,
+                channel,
+                detections_by_channel[channel],
+                tracker,
+                reid_pipeline,
+                now,
+                assigned_reid_refresh_seconds,
+            )
+            total_reid_submitted += submitted
+            total_reid_reused += reused
+            total_reid_rejected += rejected
+
+            for recovery in recovery_events:
+                recovered_id = (
+                    None
+                    if recovery.track.global_id is None
+                    else registry.resolve(recovery.track.global_id)
+                )
+                if recovery.track.global_id is not None:
+                    recovery.track.assignment_source = (
+                        "retired_recovery"
+                        if recovery.reason == "retired"
+                        else "secondary_recovery"
+                    )
+                    recovery.track.assignment_similarity = recovery.score
+                    recovery.track.assignment_last_confirmed_at = now
+                event_logger.log(
+                    "LOCAL_TRACK_RECOVERED",
+                    recovered_id,
+                    channel,
+                    recovery.track.local_id,
+                    best_similarity=recovery.score,
+                    quality=recovery.track.mean_quality,
+                    confidence=recovery.track.confidence,
+                    details=recovery.reason,
+                )
+
+            for ended_track in ended_tracks:
+                if ended_track.confirmed:
+                    event_logger.log(
+                        "TRACK_LOST",
+                        None if ended_track.global_id is None else registry.resolve(ended_track.global_id),
+                        channel,
+                        ended_track.local_id,
+                        quality=ended_track.mean_quality,
+                        confidence=ended_track.confidence,
+                    )
+                    registry.mark_track_lost(channel, ended_track)
+
+            for track in tracker.visible_tracks():
+                if not track.confirmed:
+                    continue
+                previous_state = track.assignment_state
+                previous_id = track.global_id
+                assignment = registry.assign_or_defer(
+                    track, channel, now, tracker
+                )
+                if assignment.decision in {
+                    "recognized",
+                    "stable_track_recognized",
+                    "same_camera_reidentified",
+                    "spatial_recovery",
+                    "identity_replaced",
+                } and (previous_id is None or assignment.decision == "identity_replaced"):
+                    event_logger.log(
+                        "PERSON_RECOGNIZED"
+                        if assignment.decision != "identity_replaced"
+                        else "IDENTITY_REPLACED",
+                        assignment.person_id,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                elif assignment.decision in {
+                    "new_provisional",
+                    "tracking_only_provisional",
+                } and previous_id is None:
+                    event_logger.log(
+                        "PERSON_CREATED_PROVISIONAL",
+                        assignment.person_id,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                elif assignment.decision in {
+                    "ambiguous",
+                    "ambiguous_timeout",
+                    "spatially_blocked",
+                    "collecting",
+                    "collecting_low_quality",
+                    "detached_quarantine",
+                    "duplicate_suppressed",
+                } and previous_state != assignment.decision:
+                    event_logger.log(
+                        "ASSIGNMENT_DEFERRED",
+                        None,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                if track.global_id is not None:
+                    tracks_for_memory_update.append((channel, track))
+
+        registry.prune_active_references(now)
+
+        for channel in CHANNELS:
+            if channel in frame_sizes:
+                continue
+            snapshot = channel_states[channel].snapshot()
+            image = snapshot.processed_frame if snapshot.processed_frame is not None else snapshot.frame
+            if image is not None:
+                frame_sizes[channel] = (image.shape[1], image.shape[0])
+
+        # Stage 2: solve physical contradictions before any newly assigned edge
+        # is allowed to update long-term ReID memory.
+        registry.resolve_active_identity_conflicts(
+            trackers, now, event_logger
+        )
+        registry.update_cannot_links(trackers, frame_sizes, now)
+        cross_matcher.update_zone_occupancy(trackers, frame_sizes, zone_config)
+
+        # Stage 3: only surviving assignment edges may contribute prototypes.
+        for channel, track in tracks_for_memory_update:
+            if track.global_id is None or track.misses != 0:
+                continue
+            bank_result = registry.observe_track(track, channel, now)
+            if (
+                bank_result.startswith("candidate")
+                or bank_result.startswith("seeded_")
+                or "promoted=" in bank_result
+            ):
+                event_logger.log(
+                    "BANK_UPDATE",
+                    registry.resolve(track.global_id),
+                    channel,
+                    track.local_id,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=bank_result,
+                )
+
+            (
+                window_merged,
+                canonical_id,
+                absorbed_id,
+                merge_similarity,
+                merge_margin,
+                merge_support,
+                _merge_reason,
+            ) = registry.try_window_bank_merge(
+                track, channel, trackers, now
+            )
+            if window_merged and canonical_id is not None:
+                event_logger.log(
+                    "WINDOW_BANK_MERGE",
+                    canonical_id,
+                    channel,
+                    track.local_id,
+                    other_person_id=absorbed_id,
+                    best_similarity=merge_similarity,
+                    margin=merge_margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=f"support={merge_support}",
+                )
+
+        # Active cross-camera merging is permitted only for camera pairs listed
+        # in SIMULTANEOUS_VISIBILITY. General non-overlap handover remains a
+        # sequential gallery-recognition problem.
+        cross_matcher.match(trackers, registry, zone_config, now, event_logger)
+        registry.try_provisional_merges(trackers, now, event_logger)
+        registry.resolve_active_identity_conflicts(
+            trackers, now, event_logger
+        )
+
+        reid_snapshot = reid_pipeline.snapshot()
+        for channel in batch_channels:
+            packet = packets_by_channel[channel]
+            tracker = trackers[channel]
+            annotated = draw_channel_result(
+                packet.image,
+                channel,
+                tracker,
+                registry,
+                zone_config,
+                detector_ms,
+            )
+            cv2.putText(
+                annotated,
+                (
+                    f"ReID submit:{total_reid_submitted} reuse:{total_reid_reused} "
+                    f"q:{reid_snapshot.queued} pending:{reid_snapshot.pending}"
+                ),
+                (10, 58),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            channel_states[channel].set_processed(
+                annotated,
+                packet.frame_id,
+                len(tracker.visible_tracks()),
+                len(tracker.confirmed_tracks()),
+                detector_ms,
+            )
+
+
+
+# =============================================================================
+# Concurrent YOLO worker pool and single-writer coordinator
+# =============================================================================
+
+
+def partition_channels_for_workers(
+    channels: list[int],
+    worker_count: int,
+) -> list[list[int]]:
+    """Create balanced, stable camera groups for detector workers."""
+    worker_count = max(1, min(int(worker_count), len(channels)))
+    base_size, remainder = divmod(len(channels), worker_count)
+    groups: list[list[int]] = []
+    cursor = 0
+    for worker_id in range(worker_count):
+        group_size = base_size + (1 if worker_id < remainder else 0)
+        groups.append(channels[cursor:cursor + group_size])
+        cursor += group_size
+    return groups
+
+
+class DetectorWorkerPool:
+    """Thread-safe pool of independent Ultralytics YOLO Pose model instances.
+
+    A worker owns its model, task queue, and optional CUDA stream. Worker
+    threads never touch trackers or registry state; they only convert pose-model
+    person boxes into plain CPU-side Detection objects and publish a result message.
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        worker_count: int,
+        worker_batch_size: int,
+        image_size: int,
+        new_track_confidence: float,
+        detector_low_confidence: float,
+        result_queue_size: int = DETECTOR_RESULT_QUEUE_SIZE,
+        use_explicit_cuda_streams: bool = DETECTOR_USE_EXPLICIT_CUDA_STREAMS,
+    ) -> None:
+        self.model_path = model_path
+        self.worker_count = max(1, min(int(worker_count), len(CHANNELS)))
+        self.worker_batch_size = max(1, int(worker_batch_size))
+        self.image_size = int(image_size)
+        self.new_track_confidence = float(new_track_confidence)
+        self.use_explicit_cuda_streams = bool(
+            use_explicit_cuda_streams and torch.cuda.is_available()
+        )
+        self.channel_groups = partition_channels_for_workers(
+            list(CHANNELS), self.worker_count
+        )
+        self.predict_arguments = {
+            "conf": float(detector_low_confidence),
+            "imgsz": self.image_size,
+            "device": DEVICE,
+            "half": USE_HALF,
+            "max_det": MAX_DETECTIONS_PER_CAMERA,
+            "classes": [PERSON_CLASS_ID],
+            "verbose": False,
+        }
+        self.task_queues: list[queue.Queue[DetectorBatchTask]] = [
+            queue.Queue(maxsize=1) for _ in range(self.worker_count)
+        ]
+        self.result_queue: queue.Queue[DetectorBatchResult] = queue.Queue(
+            maxsize=max(self.worker_count * 2, int(result_queue_size))
+        )
+        self.state_lock = threading.Lock()
+        self.model_init_lock = threading.Lock()
+        self.ready = [False] * self.worker_count
+        self.busy = [False] * self.worker_count
+        self.failed = [False] * self.worker_count
+        self.completed_batches = [0] * self.worker_count
+        self.completed_frames = [0] * self.worker_count
+        self.total_batch_ms = [0.0] * self.worker_count
+        self.last_batch_size = [0] * self.worker_count
+        self.last_batch_ms = [0.0] * self.worker_count
+        self.error_count = [0] * self.worker_count
+        self.threads: list[threading.Thread] = []
+
+    def start(self, stop_event: threading.Event) -> None:
+        if self.threads:
+            return
+        for worker_id in range(self.worker_count):
+            thread = threading.Thread(
+                target=self._worker,
+                args=(worker_id, stop_event),
+                name=f"YOLOWorker-{worker_id}",
+                daemon=True,
+            )
+            self.threads.append(thread)
+            thread.start()
+
+    def join(self, timeout_per_worker: float = 4.0) -> None:
+        for thread in self.threads:
+            thread.join(timeout=timeout_per_worker)
+
+    def channels_for_worker(self, worker_id: int) -> list[int]:
+        return list(self.channel_groups[worker_id])
+
+    def is_available(self, worker_id: int) -> bool:
+        with self.state_lock:
+            return (
+                self.ready[worker_id]
+                and not self.failed[worker_id]
+                and not self.busy[worker_id]
+            )
+
+    def submit(
+        self,
+        worker_id: int,
+        selected: list[tuple[int, FramePacket]],
+    ) -> bool:
+        if not selected:
+            return False
+        with self.state_lock:
+            if (
+                not self.ready[worker_id]
+                or self.failed[worker_id]
+                or self.busy[worker_id]
+            ):
+                return False
+            self.busy[worker_id] = True
+        task = DetectorBatchTask(
+            worker_id=worker_id,
+            channels=tuple(channel for channel, _packet in selected),
+            packets=tuple(packet for _channel, packet in selected),
+            submitted_at=perf_counter(),
+        )
+        try:
+            self.task_queues[worker_id].put_nowait(task)
+            return True
+        except queue.Full:
+            with self.state_lock:
+                self.busy[worker_id] = False
+            return False
+
+    def drain_results(self, maximum: int = 64) -> list[DetectorBatchResult]:
+        results: list[DetectorBatchResult] = []
+        for _ in range(maximum):
+            try:
+                result = self.result_queue.get_nowait()
+            except queue.Empty:
+                break
+            with self.state_lock:
+                self.busy[result.worker_id] = False
+            results.append(result)
+            self.result_queue.task_done()
+        return results
+
+    def snapshots(self) -> list[DetectorWorkerSnapshot]:
+        with self.state_lock:
+            output: list[DetectorWorkerSnapshot] = []
+            for worker_id in range(self.worker_count):
+                completed = self.completed_batches[worker_id]
+                output.append(
+                    DetectorWorkerSnapshot(
+                        worker_id=worker_id,
+                        channels=tuple(self.channel_groups[worker_id]),
+                        ready=self.ready[worker_id],
+                        busy=self.busy[worker_id],
+                        failed=self.failed[worker_id],
+                        completed_batches=completed,
+                        completed_frames=self.completed_frames[worker_id],
+                        last_batch_size=self.last_batch_size[worker_id],
+                        last_batch_ms=self.last_batch_ms[worker_id],
+                        average_batch_ms=(
+                            self.total_batch_ms[worker_id] / completed
+                            if completed > 0 else 0.0
+                        ),
+                        error_count=self.error_count[worker_id],
+                    )
+                )
+            return output
+
+    def _publish_result(
+        self,
+        result: DetectorBatchResult,
+        stop_event: threading.Event,
+    ) -> None:
+        while not stop_event.is_set():
+            try:
+                self.result_queue.put(result, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+        # Let the coordinator release the worker even during shutdown.
+        try:
+            self.result_queue.put_nowait(result)
+        except queue.Full:
+            with self.state_lock:
+                self.busy[result.worker_id] = False
+
+    def _worker(self, worker_id: int, stop_event: threading.Event) -> None:
+        detector: Optional[YOLO] = None
+        cuda_stream: Optional[torch.cuda.Stream] = None
+        try:
+            # Model construction is serialized to reduce startup-time disk and
+            # CUDA allocator contention while still keeping one model instance
+            # permanently owned by each inference thread.
+            with self.model_init_lock:
+                if torch.cuda.is_available() and isinstance(DEVICE, int):
+                    torch.cuda.set_device(DEVICE)
+                detector = YOLO(self.model_path, task="pose")
+                if self.use_explicit_cuda_streams:
+                    cuda_stream = torch.cuda.Stream(device=DEVICE)
+            with self.state_lock:
+                self.ready[worker_id] = True
+            print(
+                f"[YOLO POSE WORKER {worker_id}] ready channels="
+                f"{self.channel_groups[worker_id]} stream="
+                f"{'cuda' if cuda_stream is not None else 'default'}"
+            )
+        except Exception as error:
+            with self.state_lock:
+                self.failed[worker_id] = True
+                self.error_count[worker_id] += 1
+            print(f"[YOLO POSE WORKER {worker_id} INIT ERROR] {error}")
+            return
+
+        while not stop_event.is_set() or not self.task_queues[worker_id].empty():
+            try:
+                task = self.task_queues[worker_id].get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            started = perf_counter()
+            detections_by_channel: dict[int, list[Detection]] = {}
+            error_text: Optional[str] = None
+            try:
+                images = [packet.image for packet in task.packets]
+                with torch.inference_mode():
+                    if cuda_stream is not None:
+                        with torch.cuda.stream(cuda_stream):
+                            raw_results = detector.predict(
+                                source=images,
+                                **self.predict_arguments,
+                            )
+                            parsed = [
+                                parse_pose_person_detections(
+                                    result, self.new_track_confidence
+                                )
+                                for result in raw_results
+                            ]
+                        # Synchronize only this worker's stream. Other workers
+                        # may continue submitting work on their own streams.
+                        cuda_stream.synchronize()
+                    else:
+                        raw_results = detector.predict(
+                            source=images,
+                            **self.predict_arguments,
+                        )
+                        parsed = [
+                            parse_pose_person_detections(
+                                result, self.new_track_confidence
+                            )
+                            for result in raw_results
+                        ]
+                detections_by_channel = {
+                    channel: detections
+                    for channel, detections in zip(task.channels, parsed)
+                }
+            except Exception as error:
+                error_text = str(error)
+                print(f"[YOLO POSE WORKER {worker_id} ERROR] {error}")
+
+            detector_ms = (perf_counter() - started) * 1000.0
+            with self.state_lock:
+                self.completed_batches[worker_id] += 1
+                self.completed_frames[worker_id] += len(task.channels)
+                self.total_batch_ms[worker_id] += detector_ms
+                self.last_batch_size[worker_id] = len(task.channels)
+                self.last_batch_ms[worker_id] = detector_ms
+                if error_text is not None:
+                    self.error_count[worker_id] += 1
+
+            self._publish_result(
+                DetectorBatchResult(
+                    worker_id=worker_id,
+                    channels=task.channels,
+                    packets=task.packets,
+                    detections_by_channel=detections_by_channel,
+                    detector_ms=detector_ms,
+                    finished_at=perf_counter(),
+                    error=error_text,
+                ),
+                stop_event,
+            )
+            self.task_queues[worker_id].task_done()
+
+
+def process_detector_batch_result(
+    detector_result: DetectorBatchResult,
+    channel_states: dict[int, ChannelState],
+    reid_pipeline: AsyncReIDPipeline,
+    trackers: dict[int, LocalPersonTracker],
+    registry: PersonRegistry,
+    cross_matcher: CrossCameraMatcher,
+    zone_config: HandoverZoneConfig,
+    source_zone_config: SourceZoneConfig,
+    event_logger: EventLogger,
+    assigned_reid_refresh_seconds: float,
+) -> None:
+    """Apply one completed detector batch in the single coordinator thread."""
+    if detector_result.error is not None:
+        return
+
+    fresh_pairs: list[tuple[int, FramePacket]] = []
+    for channel, packet in zip(detector_result.channels, detector_result.packets):
+        if packet.frame_id <= channel_states[channel].snapshot().processed_frame_id:
+            continue
+        fresh_pairs.append((channel, packet))
+    if not fresh_pairs:
+        return
+
+    batch_channels = [channel for channel, _packet in fresh_pairs]
+    packets_by_channel = {
+        channel: packet for channel, packet in fresh_pairs
+    }
+    detections_by_channel = {
+        channel: detector_result.detections_by_channel.get(channel, [])
+        for channel in batch_channels
+    }
+    detector_ms = detector_result.detector_ms
+    now = perf_counter()
+    frame_sizes: dict[int, tuple[int, int]] = {}
+    tracks_for_memory_update: list[tuple[int, LocalPersonTrack]] = []
+    total_reid_submitted = 0
+    total_reid_reused = 0
+    total_reid_rejected = 0
+
+    # Stage 1: update every local tracker and make provisional assignment
+    # decisions. Identity memory is intentionally not updated yet.
+    for channel in batch_channels:
+        packet = packets_by_channel[channel]
+        frame_height, frame_width = packet.image.shape[:2]
+        frame_sizes[channel] = (frame_width, frame_height)
+        tracker = trackers[channel]
+        _, ended_tracks, recovery_events = tracker.update(
+            detections_by_channel[channel],
+            frame_width,
+            frame_height,
+            now,
+        )
+
+        for visible_track in tracker.visible_tracks():
+            update_track_behavior(
+                visible_track,
+                channel,
+                source_zone_config,
+                frame_width,
+                frame_height,
+                now,
+                registry,
+                event_logger,
+            )
+
+        submitted, reused, rejected = submit_reid_tasks_for_channel(
+            packet,
+            channel,
+            detections_by_channel[channel],
+            tracker,
+            reid_pipeline,
+            now,
+            assigned_reid_refresh_seconds,
+        )
+        total_reid_submitted += submitted
+        total_reid_reused += reused
+        total_reid_rejected += rejected
+
+        for recovery in recovery_events:
+            recovered_id = (
+                None
+                if recovery.track.global_id is None
+                else registry.resolve(recovery.track.global_id)
+            )
+            if recovery.track.global_id is not None:
+                recovery.track.assignment_source = (
+                    "retired_recovery"
+                    if recovery.reason == "retired"
+                    else "secondary_recovery"
+                )
+                recovery.track.assignment_similarity = recovery.score
+                recovery.track.assignment_last_confirmed_at = now
+            event_logger.log(
+                "LOCAL_TRACK_RECOVERED",
+                recovered_id,
+                channel,
+                recovery.track.local_id,
+                best_similarity=recovery.score,
+                quality=recovery.track.mean_quality,
+                confidence=recovery.track.confidence,
+                details=recovery.reason,
+            )
+
+        for ended_track in ended_tracks:
+            if ended_track.confirmed:
+                event_logger.log(
+                    "TRACK_LOST",
+                    None if ended_track.global_id is None else registry.resolve(ended_track.global_id),
+                    channel,
+                    ended_track.local_id,
+                    quality=ended_track.mean_quality,
+                    confidence=ended_track.confidence,
+                )
+                registry.mark_track_lost(channel, ended_track)
+
+        for track in tracker.visible_tracks():
+            if not track.confirmed:
+                continue
+            previous_state = track.assignment_state
+            previous_id = track.global_id
+            assignment = registry.assign_or_defer(
+                track, channel, now, tracker
+            )
+            if assignment.decision in {
+                "recognized",
+                "stable_track_recognized",
+                "same_camera_reidentified",
+                "spatial_recovery",
+                "identity_replaced",
+            } and (previous_id is None or assignment.decision == "identity_replaced"):
+                event_logger.log(
+                    "PERSON_RECOGNIZED"
+                    if assignment.decision != "identity_replaced"
+                    else "IDENTITY_REPLACED",
+                    assignment.person_id,
+                    channel,
+                    track.local_id,
+                    best_similarity=assignment.best_similarity,
+                    second_similarity=assignment.second_similarity,
+                    margin=assignment.margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=assignment.decision,
+                )
+            elif assignment.decision in {
+                "new_provisional",
+                "tracking_only_provisional",
+            } and previous_id is None:
+                event_logger.log(
+                    "PERSON_CREATED_PROVISIONAL",
+                    assignment.person_id,
+                    channel,
+                    track.local_id,
+                    best_similarity=assignment.best_similarity,
+                    second_similarity=assignment.second_similarity,
+                    margin=assignment.margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=assignment.decision,
+                )
+            elif assignment.decision in {
+                "ambiguous",
+                "ambiguous_timeout",
+                "spatially_blocked",
+                "collecting",
+                "collecting_low_quality",
+                "detached_quarantine",
+                "duplicate_suppressed",
+            } and previous_state != assignment.decision:
+                event_logger.log(
+                    "ASSIGNMENT_DEFERRED",
+                    None,
+                    channel,
+                    track.local_id,
+                    best_similarity=assignment.best_similarity,
+                    second_similarity=assignment.second_similarity,
+                    margin=assignment.margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=assignment.decision,
+                )
+            if track.global_id is not None:
+                tracks_for_memory_update.append((channel, track))
+
+    registry.prune_active_references(now)
+
+    for channel in CHANNELS:
+        if channel in frame_sizes:
+            continue
+        snapshot = channel_states[channel].snapshot()
+        image = snapshot.processed_frame if snapshot.processed_frame is not None else snapshot.frame
+        if image is not None:
+            frame_sizes[channel] = (image.shape[1], image.shape[0])
+
+    # Stage 2: solve physical contradictions before any newly assigned edge
+    # is allowed to update long-term ReID memory.
+    registry.resolve_active_identity_conflicts(
+        trackers, now, event_logger
+    )
+    registry.update_cannot_links(trackers, frame_sizes, now)
+    cross_matcher.update_zone_occupancy(trackers, frame_sizes, zone_config)
+
+    # Stage 3: only surviving assignment edges may contribute prototypes.
+    for channel, track in tracks_for_memory_update:
+        if track.global_id is None or track.misses != 0:
+            continue
+        bank_result = registry.observe_track(track, channel, now)
+        if (
+            bank_result.startswith("candidate")
+            or bank_result.startswith("seeded_")
+            or "promoted=" in bank_result
+        ):
+            event_logger.log(
+                "BANK_UPDATE",
+                registry.resolve(track.global_id),
+                channel,
+                track.local_id,
+                quality=track.mean_quality,
+                confidence=track.confidence,
+                details=bank_result,
+            )
+
+        (
+            window_merged,
+            canonical_id,
+            absorbed_id,
+            merge_similarity,
+            merge_margin,
+            merge_support,
+            _merge_reason,
+        ) = registry.try_window_bank_merge(
+            track, channel, trackers, now
+        )
+        if window_merged and canonical_id is not None:
+            event_logger.log(
+                "WINDOW_BANK_MERGE",
+                canonical_id,
+                channel,
+                track.local_id,
+                other_person_id=absorbed_id,
+                best_similarity=merge_similarity,
+                margin=merge_margin,
+                quality=track.mean_quality,
+                confidence=track.confidence,
+                details=f"support={merge_support}",
+            )
+
+    # Active cross-camera merging is permitted only for camera pairs listed
+    # in SIMULTANEOUS_VISIBILITY. General non-overlap handover remains a
+    # sequential gallery-recognition problem.
+    cross_matcher.match(trackers, registry, zone_config, now, event_logger)
+    registry.try_provisional_merges(trackers, now, event_logger)
+    registry.resolve_active_identity_conflicts(
+        trackers, now, event_logger
+    )
+
+    reid_snapshot = reid_pipeline.snapshot()
+    for channel in batch_channels:
+        packet = packets_by_channel[channel]
+        tracker = trackers[channel]
+        annotated = draw_channel_result(
+            packet.image,
+            channel,
+            tracker,
+            registry,
+            zone_config,
+            detector_ms,
+            source_zone_config,
+        )
+        if UI_DEBUG_MODE:
+            cv2.putText(
+                annotated,
+                (
+                    f"W{detector_result.worker_id} "
+                    f"ReID submit:{total_reid_submitted} "
+                    f"reuse:{total_reid_reused} q:{reid_snapshot.queued} "
+                    f"pending:{reid_snapshot.pending}"
+                ),
+                (10, 58),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+        channel_states[channel].set_processed(
+            annotated,
+            packet.frame_id,
+            len(tracker.visible_tracks()),
+            len(tracker.confirmed_tracks()),
+            detector_ms,
+        )
+
+
+def select_worker_batch(
+    worker_id: int,
+    detector_pool: DetectorWorkerPool,
+    channel_states: dict[int, ChannelState],
+    trackers: dict[int, LocalPersonTracker],
+    detector_batch_size: int,
+    batch_gather_seconds: float,
+    idle_scan_interval_seconds: float,
+    tracked_idle_scan_interval_seconds: float,
+    active_min_interval_seconds: float,
+    stop_event: threading.Event,
+) -> list[tuple[int, FramePacket]]:
+    worker_channels = detector_pool.channels_for_worker(worker_id)
+    maximum = min(detector_batch_size, len(worker_channels))
+    selected = select_motion_priority_batch(
+        channel_states,
+        trackers,
+        maximum,
+        perf_counter(),
+        idle_scan_interval_seconds,
+        tracked_idle_scan_interval_seconds,
+        active_min_interval_seconds,
+        candidate_channels=worker_channels,
+    )
+
+    # Give another camera assigned to this worker a very short opportunity to
+    # join the call, without waiting for cameras owned by other workers.
+    gather_deadline = perf_counter() + batch_gather_seconds
+    selected_channels = {channel for channel, _packet in selected}
+    while len(selected) < maximum and perf_counter() < gather_deadline:
+        extra_candidates = [
+            channel for channel in worker_channels
+            if channel not in selected_channels
+        ]
+        extra = select_motion_priority_batch(
+            channel_states,
+            trackers,
+            maximum - len(selected),
+            perf_counter(),
+            idle_scan_interval_seconds,
+            tracked_idle_scan_interval_seconds,
+            active_min_interval_seconds,
+            candidate_channels=extra_candidates,
+        )
+        for channel, packet in extra:
+            selected_channels.add(channel)
+            selected.append((channel, packet))
+        if len(selected) < maximum:
+            stop_event.wait(0.0005)
+    return selected
+
+
+def inference_worker(
+    channel_states: dict[int, ChannelState],
+    stop_event: threading.Event,
+    detector_pool: DetectorWorkerPool,
+    reid_pipeline: AsyncReIDPipeline,
+    trackers: dict[int, LocalPersonTracker],
+    registry: PersonRegistry,
+    cross_matcher: CrossCameraMatcher,
+    zone_config: HandoverZoneConfig,
+    source_zone_config: SourceZoneConfig,
+    event_logger: EventLogger,
+    detector_batch_size: int,
+    batch_gather_seconds: float,
+    idle_scan_interval_seconds: float,
+    tracked_idle_scan_interval_seconds: float,
+    active_min_interval_seconds: float,
+    assigned_reid_refresh_seconds: float,
+) -> None:
+    """Schedule independent YOLO workers and serialize all state mutation."""
+    while not stop_event.is_set():
+        did_work = False
+        loop_now = perf_counter()
+        applied_reid, stale_reid = reid_pipeline.drain_results(trackers, loop_now)
+        did_work = did_work or applied_reid > 0 or stale_reid > 0
+
+        completed_results = detector_pool.drain_results()
+        for detector_result in completed_results:
+            process_detector_batch_result(
+                detector_result,
+                channel_states,
+                reid_pipeline,
+                trackers,
+                registry,
+                cross_matcher,
+                zone_config,
+                source_zone_config,
+                event_logger,
+                assigned_reid_refresh_seconds,
+            )
+            did_work = True
+
+        for worker_id in range(detector_pool.worker_count):
+            if not detector_pool.is_available(worker_id):
+                continue
+            selected = select_worker_batch(
+                worker_id,
+                detector_pool,
+                channel_states,
+                trackers,
+                detector_batch_size,
+                batch_gather_seconds,
+                idle_scan_interval_seconds,
+                tracked_idle_scan_interval_seconds,
+                active_min_interval_seconds,
+                stop_event,
+            )
+            if selected and detector_pool.submit(worker_id, selected):
+                did_work = True
+
+        if not did_work:
+            stop_event.wait(0.0005)
+
+    # Apply any results that completed before shutdown so busy flags and final
+    # frames are not left in an inconsistent state.
+    for detector_result in detector_pool.drain_results(maximum=1024):
+        process_detector_batch_result(
+            detector_result,
+            channel_states,
+            reid_pipeline,
+            trackers,
+            registry,
+            cross_matcher,
+            zone_config,
+            source_zone_config,
+            event_logger,
+            assigned_reid_refresh_seconds,
+        )
 
 # =============================================================================
 # Mosaic UI
@@ -3873,13 +6605,20 @@ def make_channel_tile(snapshot: ChannelSnapshot) -> np.ndarray:
         base = np.zeros((TILE_HEIGHT, TILE_WIDTH, 3), dtype=np.uint8)
     tile = letterbox_tile(base, TILE_WIDTH, TILE_HEIGHT)
     cv2.rectangle(tile, (0, 0), (TILE_WIDTH - 1, TILE_HEIGHT - 1), (80, 80, 80), 1)
+    footer = (
+        f"{snapshot.status} | cap {snapshot.capture_fps:.1f} fps "
+        f"proc {snapshot.processed_fps:.1f} fps | "
+        f"q {snapshot.pending_frames} drop {snapshot.dropped_frames} "
+        f"skip {snapshot.scheduler_skipped_frames} | "
+        f"motion {snapshot.motion_score:.3f}{'*' if snapshot.motion_active else ''}"
+    )
     cv2.putText(
         tile,
-        snapshot.status,
-        (8, TILE_HEIGHT - 10),
+        footer,
+        (8, TILE_HEIGHT - 12),
         cv2.FONT_HERSHEY_SIMPLEX,
-        0.42,
-        (230, 230, 230),
+        0.50,
+        (0, 0, 255),
         1,
         cv2.LINE_AA,
     )
@@ -3890,7 +6629,7 @@ def put_lines(
     tile: np.ndarray,
     lines: list[str],
     start_y: int = 28,
-    line_height: int = 24,
+    line_height: int = 28,
 ) -> None:
     for index, line in enumerate(lines):
         y = start_y + index * line_height
@@ -3901,7 +6640,7 @@ def put_lines(
             line,
             (16, y),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.62 if index == 0 else 0.49,
+            0.72 if index == 0 else 0.56,
             (0, 255, 255) if index == 0 else (220, 220, 220),
             2 if index == 0 else 1,
             cv2.LINE_AA,
@@ -3914,11 +6653,26 @@ def make_status_tile(
     event_logger: EventLogger,
     stream_type: str,
     log_path: Path,
+    reid_pipeline: AsyncReIDPipeline,
+    detector_pool: DetectorWorkerPool,
 ) -> np.ndarray:
     tile = np.zeros((TILE_HEIGHT, TILE_WIDTH, 3), dtype=np.uint8)
     stats = registry.stats()
+    reid_stats = reid_pipeline.snapshot()
+    detector_stats = detector_pool.snapshots()
+    ready_workers = sum(item.ready and not item.failed for item in detector_stats)
+    busy_workers = sum(item.busy for item in detector_stats)
+    worker_summary = " ".join(
+        f"W{item.worker_id}:{item.last_batch_size}/{item.last_batch_ms:.0f}ms"
+        for item in detector_stats
+    )
     lines = [
         "STAGED PERSON REID",
+        (
+            f"YOLO workers: {ready_workers}/{len(detector_stats)} ready | "
+            f"busy: {busy_workers}"
+        ),
+        worker_summary or "YOLO workers starting",
         f"stream: {stream_type} | active: {stats['active']}",
         (
             f"entities: {stats['entities']} | confirmed: {stats['confirmed']} | "
@@ -3936,6 +6690,14 @@ def make_status_tile(
             f"conflict passes: {stats['conflict_passes']}"
         ),
         f"active matches: {matcher.total_matches} | rejected: {matcher.total_rejections}",
+        (
+            f"async ReID q:{reid_stats.queued} pending:{reid_stats.pending} "
+            f"done:{reid_stats.completed} drop:{reid_stats.dropped} stale:{reid_stats.stale}"
+        ),
+        (
+            f"ReID last batch:{reid_stats.last_batch_size} "
+            f"{reid_stats.last_batch_ms:.1f}ms"
+        ),
         "local recovery: secondary + retired cache enabled",
         (
             f"assign >= {registry.assign_threshold:.2f}, margin >= {registry.assign_margin:.2f}, "
@@ -3960,7 +6722,7 @@ def make_validation_tile(
         "CONTROLS / VALIDATION",
         "Q / Esc: quit",
         "S: save mosaic snapshot",
-        "Z: reload handover_zones.json",
+        "Z: reload handover zones | X: reload source zones",
         f"zone-gated handover: {'ON' if matcher.require_zone else 'OFF'}",
         f"configured zones: {sum(len(value) for value in zones.values())}",
         f"zone errors: {len(errors)} | missing reverse links: {len(missing)}",
@@ -4001,12 +6763,24 @@ def build_mosaic(
     event_logger: EventLogger,
     stream_type: str,
     log_path: Path,
+    reid_pipeline: AsyncReIDPipeline,
+    detector_pool: DetectorWorkerPool,
 ) -> np.ndarray:
     tiles = [
         make_channel_tile(channel_states[channel].snapshot())
         for channel in CHANNELS
     ]
-    tiles.append(make_status_tile(registry, matcher, event_logger, stream_type, log_path))
+    tiles.append(
+        make_status_tile(
+            registry,
+            matcher,
+            event_logger,
+            stream_type,
+            log_path,
+            reid_pipeline,
+            detector_pool,
+        )
+    )
     tiles.append(make_validation_tile(zone_config, matcher))
     rows: list[np.ndarray] = []
     for row_index in range(MOSAIC_ROWS):
@@ -4024,6 +6798,7 @@ def build_mosaic(
 # =============================================================================
 
 SETUP_WINDOW_TITLE = "Handover Zone Setup"
+SOURCE_SETUP_WINDOW_TITLE = "Production Source Zone Setup"
 SETUP_DISPLAY_MAX_WIDTH = 1280
 
 
@@ -4080,6 +6855,7 @@ class ZoneSetupEditor:
     path: Path
     channel: int
     draft: dict[int, list[dict]]
+    zone_kind: str = "handover"
     display_points: list[tuple[int, int]] = field(default_factory=list)
     preview: Optional[tuple[int, int]] = None
     frame_size: tuple[int, int] = (1, 1)
@@ -4104,14 +6880,21 @@ class ZoneSetupEditor:
         contour = np.asarray(points, dtype=np.float32).reshape((-1, 1, 2))
         if not cv2.isContourConvex(contour) or abs(float(cv2.contourArea(contour))) < 1e-6:
             raise ValueError("four points must form a non-zero convex polygon")
-        name = next_zone_name(self.zones())
-        self.zones().append(
-            {
-                "name": name,
-                "points": [[round(x, 4), round(y, 4)] for x, y in points],
-                "links": [],
-            }
-        )
+        if self.zone_kind == "source":
+            used = {str(zone.get("name", "")) for zone in self.zones()}
+            source_index = 1
+            while f"source_{source_index}" in used:
+                source_index += 1
+            name = f"source_{source_index}"
+        else:
+            name = next_zone_name(self.zones())
+        zone_payload = {
+            "name": name,
+            "points": [[round(x, 4), round(y, 4)] for x, y in points],
+        }
+        if self.zone_kind == "handover":
+            zone_payload["links"] = []
+        self.zones().append(zone_payload)
         save_zone_draft(self.path, self.draft)
         return name
 
@@ -4158,7 +6941,15 @@ def zone_setup_mouse_callback(
         if len(editor.display_points) == 4:
             try:
                 name = editor.add_current_zone()
-                print(f"[ZONES] Added ch{editor.channel}/{name}; edit links in JSON")
+                suffix = (
+                    "; edit links in JSON"
+                    if editor.zone_kind == "handover"
+                    else ""
+                )
+                print(
+                    f"[{editor.zone_kind.upper()} ZONES] "
+                    f"Added ch{editor.channel}/{name}{suffix}"
+                )
             except ValueError as error:
                 print(f"[ZONES] Could not add zone: {error}")
             editor.reset()
@@ -4184,12 +6975,20 @@ def draw_zone_setup_overlay(display: np.ndarray, editor: ZoneSetupEditor) -> Non
             dtype=np.int32,
         )
         links = list(raw_zone.get("links", []))
-        color = (80, 220, 80) if links else (0, 200, 255)
+        if editor.zone_kind == "source":
+            color = (255, 80, 255)
+            label = f"SOURCE:{raw_zone.get('name', 'source')}"
+        else:
+            color = (80, 220, 80) if links else (0, 200, 255)
+            label = (
+                f"{raw_zone.get('name', 'zone')} "
+                f"links={links or 'edit JSON'}"
+            )
         cv2.polylines(display, [polygon], True, color, 2, cv2.LINE_AA)
         anchor = tuple(int(value) for value in polygon[0])
         cv2.putText(
             display,
-            f"{raw_zone.get('name', 'zone')} links={links or 'edit JSON'}",
+            label,
             (anchor[0] + 4, max(18, anchor[1] - 6)),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.48,
@@ -4238,11 +7037,24 @@ def run_zone_setup(
     password: str,
     stream_type: str,
     start_channel: int,
+    zone_kind: str = "handover",
 ) -> None:
     if start_channel not in CHANNELS:
         raise ValueError(f"--setup-channel must be one of {CHANNELS}")
-    editor = ZoneSetupEditor(path, start_channel, load_zone_draft(path))
-    states = {channel: ChannelState(channel) for channel in CHANNELS}
+    if zone_kind not in {"handover", "source"}:
+        raise ValueError("zone_kind must be 'handover' or 'source'")
+    editor = ZoneSetupEditor(
+        path=path,
+        channel=start_channel,
+        draft=load_zone_draft(path),
+        zone_kind=zone_kind,
+    )
+    window_title = (
+        SOURCE_SETUP_WINDOW_TITLE
+        if zone_kind == "source"
+        else SETUP_WINDOW_TITLE
+    )
+    states = {channel: ChannelState(channel, frame_queue_size=1) for channel in CHANNELS}
     stop_event = threading.Event()
     threads = [
         threading.Thread(
@@ -4253,11 +7065,11 @@ def run_zone_setup(
         )
         for channel in CHANNELS
     ]
-    cv2.namedWindow(SETUP_WINDOW_TITLE, cv2.WINDOW_NORMAL)
-    cv2.setMouseCallback(SETUP_WINDOW_TITLE, zone_setup_mouse_callback, editor)
+    cv2.namedWindow(window_title, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(window_title, zone_setup_mouse_callback, editor)
     for thread in threads:
         thread.start()
-    print("[ZONES] LMB x4 draw | RMB cancel/delete | P/N camera | S save | Q quit")
+    print(f"[{zone_kind.upper()} ZONES] LMB x4 draw | RMB cancel/delete | P/N camera | S save | Q quit")
     try:
         while not stop_event.is_set():
             snapshot = states[editor.channel].snapshot()
@@ -4298,7 +7110,7 @@ def run_zone_setup(
                 1,
                 cv2.LINE_AA,
             )
-            cv2.imshow(SETUP_WINDOW_TITLE, display)
+            cv2.imshow(window_title, display)
             key = cv2.waitKeyEx(10)
             if key < 0:
                 continue
@@ -4330,7 +7142,7 @@ def run_zone_setup(
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description=(
-            "Stable multi-camera person ReID with local-track resurrection, "
+            "Stable multi-camera pose-box person ReID with local-track resurrection, "
             "trusted/candidate prototype banks, open-set thresholds, conservative "
             "merging, and optional reciprocal-zone gating."
         )
@@ -4361,6 +7173,92 @@ def parse_args() -> argparse.Namespace:
         default=REID_BATCH_SIZE,
         help="Maximum person crops per Torchreid GPU batch.",
     )
+    parser.add_argument(
+        "--frame-queue-size",
+        type=int,
+        default=CAPTURE_FRAME_QUEUE_SIZE,
+        help="Per-camera bounded capture queue. Oldest frames are dropped on overflow.",
+    )
+    parser.add_argument(
+        "--detector-batch-size",
+        type=int,
+        default=DETECTOR_BATCH_SIZE,
+        help="Maximum camera frames per YOLO call; smaller batches reduce latency.",
+    )
+    parser.add_argument(
+        "--detector-workers",
+        type=int,
+        default=DETECTOR_WORKERS,
+        help=(
+            "Number of independent YOLO Pose model instances. Cameras are split "
+            "into balanced fixed groups across workers."
+        ),
+    )
+    parser.add_argument(
+        "--detector-result-queue-size",
+        type=int,
+        default=DETECTOR_RESULT_QUEUE_SIZE,
+        help="Maximum completed YOLO batches waiting for the coordinator.",
+    )
+    parser.add_argument(
+        "--no-explicit-cuda-streams",
+        action="store_true",
+        help="Use PyTorch's default CUDA stream instead of one stream per worker.",
+    )
+    parser.add_argument(
+        "--batch-gather-ms",
+        type=float,
+        default=INFERENCE_BATCH_GATHER_SECONDS * 1000.0,
+        help="Maximum wait used to gather a detector micro-batch.",
+    )
+    parser.add_argument(
+        "--reid-refresh-seconds",
+        type=float,
+        default=REID_REFRESH_SECONDS,
+        help="Minimum OSNet refresh interval for an easy geometry-matched track.",
+    )
+    parser.add_argument(
+        "--idle-scan-seconds",
+        type=float,
+        default=IDLE_CAMERA_SCAN_INTERVAL_SECONDS,
+        help="Heartbeat interval for cameras with no motion and no local tracks.",
+    )
+    parser.add_argument(
+        "--tracked-idle-scan-seconds",
+        type=float,
+        default=TRACKED_IDLE_SCAN_INTERVAL_SECONDS,
+        help="Scan interval for cameras with tracks but no current scene motion.",
+    )
+    parser.add_argument(
+        "--active-min-interval",
+        type=float,
+        default=ACTIVE_CAMERA_MIN_INTERVAL_SECONDS,
+        help="Minimum interval between detector updates for active cameras.",
+    )
+    parser.add_argument(
+        "--reid-queue-size",
+        type=int,
+        default=REID_TASK_QUEUE_SIZE,
+        help="Maximum pending asynchronous OSNet crop tasks.",
+    )
+    parser.add_argument(
+        "--reid-gather-ms",
+        type=float,
+        default=REID_WORKER_GATHER_SECONDS * 1000.0,
+        help="Maximum wait used to gather one asynchronous OSNet batch.",
+    )
+    parser.add_argument(
+        "--reid-result-max-age",
+        type=float,
+        default=REID_RESULT_MAX_AGE_SECONDS,
+        help="Discard embeddings returned after this many seconds.",
+    )
+    parser.add_argument(
+        "--ui-wait-ms",
+        type=int,
+        default=UI_WAIT_MS,
+        help="OpenCV UI wait time; 1 ms gives the highest display refresh.",
+    )
     parser.add_argument("--reid-weights", type=Path, default=DEFAULT_REID_WEIGHTS)
     parser.add_argument("--assign-threshold", type=float, default=ASSIGN_SIMILARITY_THRESHOLD)
     parser.add_argument("--assign-margin", type=float, default=ASSIGN_SECOND_BEST_MARGIN)
@@ -4369,8 +7267,19 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--merge-margin", type=float, default=MERGE_SECOND_BEST_MARGIN)
     parser.add_argument("--zone-overlap", type=float, default=ZONE_BBOX_OVERLAP_MIN_FRACTION)
     parser.add_argument("--zones", type=Path, default=HANDOVER_ZONES_PATH)
+    parser.add_argument(
+        "--source-zones",
+        type=Path,
+        default=SOURCE_ZONES_PATH,
+        help="Channel-wise production/source polygons used by behavior analysis.",
+    )
     parser.add_argument("--require-zone-handover", action="store_true")
     parser.add_argument("--setup-zones", action="store_true")
+    parser.add_argument(
+        "--setup-source-zones",
+        action="store_true",
+        help="Open the four-click editor for production/source polygons.",
+    )
     parser.add_argument("--setup-channel", type=int, default=CHANNELS[0])
     parser.add_argument("--log", type=Path, default=DEFAULT_LOG_PATH)
     return parser.parse_args()
@@ -4412,15 +7321,62 @@ def main() -> None:
         )
     if args.reid_batch_size < 1:
         raise ValueError("--reid-batch-size must be positive")
+    if args.frame_queue_size < 1:
+        raise ValueError("--frame-queue-size must be positive")
+    if not 1 <= args.detector_batch_size <= len(CHANNELS):
+        raise ValueError(f"--detector-batch-size must be in [1,{len(CHANNELS)}]")
+    if not 1 <= args.detector_workers <= len(CHANNELS):
+        raise ValueError(f"--detector-workers must be in [1,{len(CHANNELS)}]")
+    if args.detector_result_queue_size < 1:
+        raise ValueError("--detector-result-queue-size must be positive")
+    if args.batch_gather_ms < 0:
+        raise ValueError("--batch-gather-ms must be non-negative")
+    if args.reid_refresh_seconds < 0:
+        raise ValueError("--reid-refresh-seconds must be non-negative")
+    if args.idle_scan_seconds <= 0:
+        raise ValueError("--idle-scan-seconds must be positive")
+    if args.tracked_idle_scan_seconds <= 0:
+        raise ValueError("--tracked-idle-scan-seconds must be positive")
+    if args.active_min_interval < 0:
+        raise ValueError("--active-min-interval must be non-negative")
+    if args.reid_queue_size < 1:
+        raise ValueError("--reid-queue-size must be positive")
+    if args.reid_gather_ms < 0:
+        raise ValueError("--reid-gather-ms must be non-negative")
+    if args.reid_result_max_age <= 0:
+        raise ValueError("--reid-result-max-age must be positive")
+    if args.ui_wait_ms < 1:
+        raise ValueError("--ui-wait-ms must be positive")
+    if args.setup_zones and args.setup_source_zones:
+        raise ValueError(
+            "Use only one of --setup-zones or --setup-source-zones at a time"
+        )
 
     print(f"[CONFIG] channels={CHANNELS}")
     print(
-        f"[CONFIG] detector={args.model} device={DEVICE} imgsz={args.imgsz} "
+        f"[CONFIG] pose_detector={args.model} device={DEVICE} imgsz={args.imgsz} "
         f"low_conf={args.detector_low_conf:.3f} new_track_conf={args.conf:.3f}"
     )
     print(
         f"[CONFIG] reid={args.reid_model} weights={args.reid_weights.resolve()} "
-        f"batch={args.reid_batch_size}"
+        f"batch={args.reid_batch_size} refresh={args.reid_refresh_seconds:.2f}s"
+    )
+    print(
+        f"[CONFIG] frame_queue={args.frame_queue_size} "
+        f"detector_workers={args.detector_workers} "
+        f"worker_batch={args.detector_batch_size} "
+        f"streams={'default' if args.no_explicit_cuda_streams else 'explicit'} "
+        f"gather={args.batch_gather_ms:.1f}ms ui_wait={args.ui_wait_ms}ms"
+    )
+    print(
+        f"[CONFIG] motion_scheduler idle_scan={args.idle_scan_seconds:.2f}s "
+        f"tracked_idle={args.tracked_idle_scan_seconds:.2f}s "
+        f"active_min={args.active_min_interval:.3f}s"
+    )
+    print(
+        f"[CONFIG] async_reid queue={args.reid_queue_size} "
+        f"gather={args.reid_gather_ms:.1f}ms max_age={args.reid_result_max_age:.1f}s "
+        f"assigned_refresh={args.reid_refresh_seconds:.2f}s"
     )
     print(
         f"[CONFIG] assign={args.assign_threshold:.3f} margin={args.assign_margin:.3f} "
@@ -4437,6 +7393,10 @@ def main() -> None:
     })
     print(f"[CONFIG] simultaneous_visibility={simultaneous_pairs}")
     print(f"[CONFIG] require_zone_handover={args.require_zone_handover}")
+    print(
+        f"[CONFIG] source_zones={args.source_zones.resolve()} "
+        f"ui_debug={UI_DEBUG_MODE}"
+    )
 
     if args.setup_zones:
         run_zone_setup(
@@ -4445,18 +7405,38 @@ def main() -> None:
             password=password,
             stream_type=args.stream_type,
             start_channel=args.setup_channel,
+            zone_kind="handover",
+        )
+        return
+    if args.setup_source_zones:
+        run_zone_setup(
+            path=args.source_zones,
+            username=username,
+            password=password,
+            stream_type=args.stream_type,
+            start_channel=args.setup_channel,
+            zone_kind="source",
         )
         return
 
-    detector = YOLO(args.model)
     embedder = TorchreidEmbedder(
         args.reid_model,
         args.reid_weights,
         REID_DEVICE,
         batch_size=args.reid_batch_size,
     )
+    reid_pipeline = AsyncReIDPipeline(
+        embedder,
+        task_queue_size=args.reid_queue_size,
+        gather_seconds=args.reid_gather_ms / 1000.0,
+        result_max_age_seconds=args.reid_result_max_age,
+    )
     zone_config = HandoverZoneConfig(args.zones)
-    channel_states = {channel: ChannelState(channel) for channel in CHANNELS}
+    source_zone_config = SourceZoneConfig(args.source_zones)
+    channel_states = {
+        channel: ChannelState(channel, frame_queue_size=args.frame_queue_size)
+        for channel in CHANNELS
+    }
     trackers = {channel: LocalPersonTracker(channel) for channel in CHANNELS}
     registry = PersonRegistry(
         assign_threshold=args.assign_threshold,
@@ -4471,6 +7451,17 @@ def main() -> None:
     )
     event_logger = EventLogger(args.log)
     stop_event = threading.Event()
+    detector_pool = DetectorWorkerPool(
+        model_path=args.model,
+        worker_count=args.detector_workers,
+        worker_batch_size=args.detector_batch_size,
+        image_size=args.imgsz,
+        new_track_confidence=args.conf,
+        detector_low_confidence=args.detector_low_conf,
+        result_queue_size=args.detector_result_queue_size,
+        use_explicit_cuda_streams=not args.no_explicit_cuda_streams,
+    )
+    print(f"[CONFIG] worker_groups={detector_pool.channel_groups}")
 
     capture_threads = [
         threading.Thread(
@@ -4492,18 +7483,22 @@ def main() -> None:
         args=(
             channel_states,
             stop_event,
-            detector,
-            embedder,
+            detector_pool,
+            reid_pipeline,
             trackers,
             registry,
             matcher,
             zone_config,
+            source_zone_config,
             event_logger,
-            args.imgsz,
-            args.conf,
-            args.detector_low_conf,
+            args.detector_batch_size,
+            args.batch_gather_ms / 1000.0,
+            args.idle_scan_seconds,
+            args.tracked_idle_scan_seconds,
+            args.active_min_interval,
+            args.reid_refresh_seconds,
         ),
-        name="StableBatchedYOLOReID",
+        name="ConcurrentYOLOPoseCoordinator",
         daemon=True,
     )
 
@@ -4511,6 +7506,8 @@ def main() -> None:
     cv2.resizeWindow(WINDOW_TITLE, WINDOW_WIDTH, WINDOW_HEIGHT)
     for thread in capture_threads:
         thread.start()
+    reid_pipeline.start(stop_event)
+    detector_pool.start(stop_event)
     inference_thread.start()
 
     last_mosaic: Optional[np.ndarray] = None
@@ -4524,10 +7521,12 @@ def main() -> None:
                 event_logger,
                 args.stream_type,
                 args.log,
+                reid_pipeline,
+                detector_pool,
             )
             last_mosaic = mosaic
             cv2.imshow(WINDOW_TITLE, mosaic)
-            key = cv2.waitKeyEx(10)
+            key = cv2.waitKeyEx(args.ui_wait_ms)
             if key < 0:
                 continue
             ascii_key = key & 0xFF
@@ -4535,6 +7534,8 @@ def main() -> None:
                 break
             if ascii_key == ord("z"):
                 zone_config.reload()
+            elif ascii_key == ord("x"):
+                source_zone_config.reload()
             elif ascii_key == ord("s") and last_mosaic is not None:
                 SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
                 timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
@@ -4547,6 +7548,8 @@ def main() -> None:
         for thread in capture_threads:
             thread.join(timeout=(OPEN_TIMEOUT_MS / 1000.0) + 0.5)
         inference_thread.join(timeout=3.0)
+        detector_pool.join(timeout_per_worker=4.0)
+        reid_pipeline.join(timeout=3.0)
         cv2.destroyAllWindows()
 
 
