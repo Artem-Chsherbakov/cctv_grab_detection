@@ -1,0 +1,9464 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import queue
+import threading
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime
+from itertools import combinations
+from pathlib import Path
+from time import perf_counter
+from typing import Optional
+from urllib.parse import quote
+
+# Must be configured before importing cv2.
+os.environ.setdefault(
+    "OPENCV_FFMPEG_CAPTURE_OPTIONS",
+    "rtsp_transport;tcp|stimeout;3000000",
+)
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
+import cv2
+import sys
+print("[PYTHON]", sys.executable)
+print("[CV2 FILE]", cv2.__file__)
+print("[CV2 VERSION]", cv2.__version__)
+
+for line in cv2.getBuildInformation().splitlines():
+    if "GUI:" in line:
+        print("[CV2 GUI]", line.strip())
+import numpy as np
+import torch
+from ultralytics import YOLO
+
+try:
+    from scipy.optimize import linear_sum_assignment
+except Exception:  # Optional dependency; a deterministic greedy fallback is used.
+    linear_sum_assignment = None
+
+
+'''
+# Pose -> helmet -> symbol pipeline with CLAHE preprocessing for the symbol model:
+python stable_multicam_pose_helmet_symbol_reid.py \
+    --model yolo11m-pose.pt \
+    --symbol-model /home/linuxoid/pulsar/symbols_tune/hat_symbols_clahe/runs/yolo26n_hat_symbols_clahe-3/weights/best.pt
+    --symbol-preprocessing clahe \
+    --symbol-conf 0.25 \
+    --detector-workers 4 \
+    --detector-batch-size 1 \
+    --imgsz 896 \
+    --frame-queue-size 2 \
+    --idle-scan-seconds 0.001 \
+    --tracked-idle-scan-seconds 0.001 \
+    --active-min-interval 0 \
+    --batch-gather-ms 50 \
+    --no-explicit-cuda-streams \
+    --symbol-min-detections 6 \
+    --symbol-min-frames 3 \
+    --symbol-min-winner-share 0.64 \
+    --symbol-min-vote-margin 0.20
+
+
+# stable 8-6 fps
+
+python stable_multicam_pose_helmet_symbol_reid.py \
+  --model yolo11m-pose.pt \
+  --symbol-model /home/linuxoid/pulsar/symbols_tune/hat_symbols_clahe/runs/yolo26n_hat_symbols_clahe-3/weights/best.pt \
+  --symbol-preprocessing clahe \
+  --symbol-conf 0.25 \
+  --stream-type sub \
+  --imgsz 896 \
+  --detector-workers 1 \
+  --detector-batch-size 10 \
+  --frame-queue-size 1 \
+  --idle-scan-seconds 0.001 \
+  --tracked-idle-scan-seconds 0.001 \
+  --active-min-interval 0 \
+  --batch-gather-ms 0 \
+  --no-explicit-cuda-streams \
+  --helmet-head-max-distance 0.10 \
+  --symbol-min-detections 6 \
+  --symbol-min-frames 3 \
+  --symbol-min-winner-share 0.64 \
+  --symbol-min-vote-margin 0.20
+
+
+
+# Disable the third stage by omitting --symbol-model.
+# Use --symbol-preprocessing none for an RGB-trained symbol model.
+
+python stable_multicam_pose_helmet_symbol_reid.py \
+  --model yolo11x-pose.pt \
+  --symbol-model /home/linuxoid/pulsar/symbols_tune/hat_symbols_clahe/runs/yolo26n_hat_symbols_clahe-3/weights/best.pt \
+  --symbol-preprocessing clahe \
+  --symbol-conf 0.25 \
+  --imgsz 960 \
+  --batch-gather-ms 0 \
+  --detector-batch-size 4 \
+  --detector-workers 1 \
+  --frame-queue-size 1 \
+  --no-explicit-cuda-streams \
+  --symbol-min-detections 6 \
+  --symbol-min-frames 3 \
+  --symbol-min-winner-share 0.64 \
+  --symbol-min-vote-margin 0.20
+
+
+'''
+
+
+'''
+yolo export model=yolo11m-pose.pt format=engine imgsz=640 batch=5 dynamic=False half=True device=0 workspace=6
+'''
+
+'''
+python stable_multicam_pose_helmet_toggle.py --setup-source-zones --setup-channel 14
+'''
+
+
+# =============================================================================
+# Configuration
+# =============================================================================
+SINGLE_CHANNEL = True
+#CHANNELS = [13, 14]
+#CHANNELS = [5, 6, 7, 8, 9, 10, 11, 13, 14, 15]
+#CHANNELS = [10, 11, 14, 15]
+if SINGLE_CHANNEL:
+    #CHANNELS = [10, 11, 14, 15]
+    CHANNELS = [14]
+else:
+    #CHANNELS = [10, 11, 14, 15]
+    CHANNELS = [5, 6, 7, 8, 9, 10, 11, 13, 14, 15]
+HOST = "192.168.3.11"
+RTSP_PORT = 554
+DEFAULT_STREAM_TYPE = "sub"
+
+DETECTOR_MODEL_PATH = "yolo11x-pose.pt"
+PERSON_CLASS_ID = 0
+POSE_KEYPOINT_THRESHOLD = 0.30
+DRAW_POSE_SKELETON = False
+
+# Runtime mode switch. This is intentionally the only switch required:
+#   False -> preserve the original asynchronous OSNet multi-camera ReID mode.
+#   True  -> disable OSNet appearance embeddings, retain channel-local tracking,
+#            run helmet+symbol inference, and use the accumulated three-bit hat
+#            code as the global cross-camera identity.
+HELMET_REID = True
+HELMET_MODEL_PATH = Path(
+    "/home/linuxoid/pulsar/helmet_reid/hat_tune/yolo26_tune/yolo26n_head_hat.pt"
+)
+HELMET_CONFIDENCE = 0.20
+HELMET_IMAGE_SIZE = 640
+HELMET_MAX_DETECTIONS_PER_PERSON = 12
+
+# A channel-wide one-to-one association is performed after helmet inference.
+# Every physical helmet may belong to at most one person, and every person may
+# receive at most one helmet. Distance is measured from the pose-derived head
+# landmarks to the helmet bbox and normalized by shoulder-to-hip torso length.
+# If a reliable torso cannot be recovered, the person bbox height is used.
+# Rejected helmets never enter the third-stage symbol detector.
+HELMET_HEAD_MAX_DISTANCE_RATIO = 0.10
+HELMET_ASSOCIATION_DUPLICATE_IOU = 0.60
+HELMET_ASSOCIATION_DUPLICATE_CONTAINMENT = 0.82
+
+# Optional third stage: run a six-class symbol detector on each detected helmet.
+# Inputs reproduce the training geometry: a padded hat crop is letterboxed to
+# 640x640 before optional grayscale+CLAHE preprocessing. The model still receives
+# three channels so pretrained/exported Ultralytics interfaces remain unchanged.
+SYMBOL_MODEL_ACTIVE = True
+SYMBOL_CONFIDENCE = 0.25
+SYMBOL_IMAGE_SIZE = 640
+SYMBOL_MAX_DETECTIONS_PER_HELMET = 24
+SYMBOL_HAT_PADDING_FRACTION = 0.20
+SYMBOL_CLAHE_CLIP_LIMIT = 3.8
+SYMBOL_CLAHE_GRID_SIZE = (8, 8)
+
+# Hat-code semantics. Dotted means bit 1 and plain/regular means bit 0.
+# square is the most-significant bit, triangle is the middle bit, and circle is
+# the least-significant bit. Example: dotted square + dotted triangle + plain
+# circle -> 110b -> code 6. The hat carries repeated copies of the same triplet,
+# therefore up to three non-overlapping observations per group are admitted from
+# one frame.
+SYMBOL_GROUPS = ("square", "triangle", "circle")
+SYMBOL_BIT_WEIGHTS = {"square": 4, "triangle": 2, "circle": 1}
+SYMBOL_MIN_DETECTIONS_PER_GROUP = 6
+SYMBOL_MIN_DISTINCT_FRAMES_PER_GROUP = 3
+SYMBOL_MIN_WINNER_SHARE = 0.64
+SYMBOL_MIN_NORMALIZED_MARGIN = 0.20
+SYMBOL_MAX_VOTES_PER_GROUP_PER_FRAME = 3
+SYMBOL_DUPLICATE_IOU = 0.55
+SYMBOL_BANK_MAX_OBSERVATIONS_PER_GROUP = 120
+SYMBOL_CODE_CONFIRMATION_UPDATES = 3
+SYMBOL_CODE_REPLACEMENT_UPDATES = 8
+SYMBOL_CODE_REPLACEMENT_CONFIDENCE_MARGIN = 0.08
+HELMET_CODE_EXISTING_ASSIGNMENT_BONUS = 0.20
+
+# Production UI is intentionally quiet. Enable this to render inferred anchors,
+# keypoint indices, ReID scores, and worker/ReID diagnostics.
+UI_DEBUG_MODE = False
+DRAW_POSE_KEYPOINT_INDEXES = False
+
+# Source-to-concealment behavior analysis. Source contact is detected with both
+# the raw wrist and the forearm-extrapolated palm. A source contact arms only
+# that hand; the timer is local to the camera track and therefore never mixes
+# image coordinates from different channels.
+SOURCE_CONTACT_MIN_FRAMES = 2
+SOURCE_TO_CONCEALMENT_TIMEOUT_SECONDS = 4.0
+CONCEALMENT_SHORT_DWELL_SECONDS = 0.25
+CONCEALMENT_LONG_DWELL_SECONDS = 0.45
+CONCEALMENT_MIN_HIT_FRAMES = 3
+CONCEALMENT_EVENT_MIN_SCORE = 4
+HEAD_SCAN_CONTEXT_SECONDS = 2.0
+HEAD_YAW_DIRECTION_THRESHOLD = 0.18
+HEAD_YAW_CHANGE_MIN_INTERVAL_SECONDS = 0.18
+PALM_EXTENSION_FOREARM = 0.42
+POCKET_DOWN_LEG_FRACTION = 0.18
+
+# Normalized by shoulder-centre to hip-centre distance (torso scale).
+CONCEALMENT_POINT_THRESHOLDS = {
+    "left_pocket": 0.32,
+    "right_pocket": 0.32,
+    "waistband": 0.30,
+    "left_chest": 0.29,
+    "right_chest": 0.29,
+    "collar": 0.28,
+    "left_armpit": 0.28,
+    "right_armpit": 0.28,
+    "face": 0.28,
+    "left_boot": 0.32,
+    "right_boot": 0.32,
+}
+SLEEVE_SEGMENT_THRESHOLD = 0.18
+
+COCO_SKELETON = (
+    (0, 1), (0, 2), (1, 3), (2, 4),
+    (3, 5), (4, 6), (5, 6),
+    (5, 7), (7, 9),
+    (6, 8), (8, 10),
+    (5, 11), (6, 12), (11, 12),
+    (11, 13), (13, 15),
+    (12, 14), (14, 16),
+)
+# YOLO Pose runs at a low threshold so weak person-pose boxes can recover an existing
+# trajectory. Only detections above CONFIDENCE_THRESHOLD may start a new track.
+DETECTOR_LOW_CONFIDENCE = 0.12
+CONFIDENCE_THRESHOLD = 0.35
+# 832 uses about 1.69x as many detector pixels as 640 and is the default
+# high-fidelity setting for the available additional VRAM.
+IMAGE_SIZE = 960
+MAX_DETECTIONS_PER_CAMERA = 60
+# Low-latency scheduler settings. Frames are queued per camera instead of being
+# overwritten while inference is busy. Smaller detector batches reduce the
+# time between updates for each channel; tune upward if throughput improves on
+# the target GPU.
+CAPTURE_FRAME_QUEUE_SIZE = 2
+# Use the available VRAM for a larger YOLO Pose batch. This improves aggregate GPU
+# throughput, but motion-priority scheduling is still what saves work when most
+# cameras are idle. The value follows CHANNELS automatically.
+DETECTOR_BATCH_SIZE = min(10, len(CHANNELS))
+INFERENCE_BATCH_GATHER_SECONDS = 0.002
+# Detector worker pool. Every worker owns a separate Ultralytics YOLO Pose instance
+# and, when CUDA is available, a separate CUDA stream. A single coordinator
+# remains the only writer to trackers, identity memory, and visualization state.
+# Start with 1, then compare 2 and len(CHANNELS) using the same camera set.
+DETECTOR_WORKERS = 1
+DETECTOR_RESULT_QUEUE_SIZE = 32
+DETECTOR_USE_EXPLICIT_CUDA_STREAMS = True
+
+# Motion-priority scheduling. Motion is measured on a very small grayscale
+# preview in the capture thread, so every decoded frame can wake an idle camera
+# without running YOLO on every camera continuously. Cameras with live tracks
+# are always treated as active even if the person is seated or temporarily
+# motionless. Idle cameras still receive heartbeat scans to catch static scenes
+# and recover from imperfect motion detection.
+MOTION_ANALYSIS_WIDTH = 160
+MOTION_ANALYSIS_STRIDE = 2
+MOTION_PIXEL_THRESHOLD = 22
+MOTION_ACTIVE_RATIO = 0.006
+MOTION_SCORE_ALPHA = 0.35
+MOTION_ACTIVE_HOLD_SECONDS = 1.50
+IDLE_CAMERA_SCAN_INTERVAL_SECONDS = 0.85
+# A camera that still owns local tracks but currently has no scene motion uses
+# this middle cadence. It keeps seated/occluded people alive without consuming
+# the same detector budget as a camera with active movement.
+TRACKED_IDLE_SCAN_INTERVAL_SECONDS = 0.30
+ACTIVE_CAMERA_MIN_INTERVAL_SECONDS = 0.0
+MOTION_PRIORITY_BONUS = 100.0
+TRACK_PRIORITY_BONUS = 200.0
+# A strongly geometry-matched track does not need a fresh OSNet embedding on
+# every frame. Reusing its recent tracklet embedding lets YOLO process more
+# frames while uncertain/new detections still receive ReID immediately.
+REID_REFRESH_SECONDS = 3.00
+REID_REUSE_MIN_IOU = 0.45
+REID_REUSE_MAX_CENTER_DISTANCE = 0.035
+
+# ReID is asynchronous and intentionally lower-frequency than detection. New,
+# unresolved, recovered, or fast-moving tracks receive frequent embeddings;
+# stable assigned tracks are refreshed much less often. This protects detector
+# FPS while retaining enough appearance evidence for identity correction.
+REID_UNASSIGNED_REFRESH_SECONDS = 0.65
+REID_AMBIGUOUS_REFRESH_SECONDS = 0.85
+REID_ASSIGNED_REFRESH_SECONDS = REID_REFRESH_SECONDS
+REID_FAST_MOTION_REFRESH_SECONDS = 0.55
+REID_FAST_MOTION_NORMALIZED_SPEED = 0.12
+REID_TASK_QUEUE_SIZE = 256
+REID_RESULT_QUEUE_SIZE = 512
+REID_WORKER_GATHER_SECONDS = 0.010
+REID_RESULT_MAX_AGE_SECONDS = 4.0
+
+DEVICE: int | str = 0 if torch.cuda.is_available() else "cpu"
+USE_HALF = torch.cuda.is_available()
+REID_DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
+
+REID_MODEL_NAME = "osnet_x0_25"
+DEFAULT_REID_WEIGHTS = Path(
+    os.environ.get("REID_WEIGHTS", "../generic_reid/osnet_x0_25_msmt17.pt")
+)
+
+REID_IMAGE_HEIGHT = 256
+REID_IMAGE_WIDTH = 128
+REID_MIN_BOX_HEIGHT = 48
+REID_MIN_BOX_WIDTH = 16
+REID_HORIZONTAL_CROP_MARGIN = 0.04
+# FeatureExtractor receives crops in large GPU batches. Lower this only if the
+# selected ReID model or checkpoint exhausts VRAM.
+REID_BATCH_SIZE = 96
+
+OPEN_TIMEOUT_MS = 3000
+READ_TIMEOUT_MS = 1500
+RECONNECT_DELAY_SECONDS = 0.35
+
+# Local tracker: motion/geometry dominate; ReID is only supporting evidence.
+LOCAL_CONFIRM_HITS = 4
+LOCAL_MAX_MISSES = 40
+LOCAL_TRACK_TIMEOUT_SECONDS = 6.0
+LOCAL_MIN_IOU = 0.02
+LOCAL_MAX_CENTER_DISTANCE = 0.24
+LOCAL_MATCH_MIN_SCORE = 0.20
+LOCAL_REID_WEIGHT = 0.16
+LOCAL_VELOCITY_ALPHA = 0.55
+ACTIVE_TRACK_MAX_AGE_SECONDS = 6.5
+
+# A second, looser association stage revives missed tracks before a new local
+# track is allowed to appear over the same person.
+SECONDARY_RECOVERY_BOX_SCALE = 1.40
+SECONDARY_RECOVERY_MIN_IOU = 0.16
+SECONDARY_RECOVERY_MAX_CENTER_DISTANCE = 0.15
+SECONDARY_RECOVERY_MIN_REID = 0.52
+SECONDARY_RECOVERY_MIN_SCORE = 0.34
+
+# Ended local tracks remain recoverable on the same camera. Spatial evidence is
+# gradually weakened with age while appearance remains dominant.
+LOCAL_REACQUIRE_WINDOW_SECONDS = 30.0
+LOCAL_REACQUIRE_REID_THRESHOLD = 0.66
+LOCAL_REACQUIRE_MIN_SCORE = 0.62
+LOCAL_REACQUIRE_TIME_SCALE_SECONDS = 15.0
+RETIRED_TRACK_CACHE_SIZE = 256
+
+# Duplicate detections and spatial ownership safeguards.
+DUPLICATE_PERSON_IOU_THRESHOLD = 0.72
+DUPLICATE_PERSON_CONTAINMENT_THRESHOLD = 0.86
+SPATIAL_OWNER_EXPANSION = 1.40
+SPATIAL_OWNER_MIN_EXPANDED_IOU = 0.25
+SPATIAL_OWNER_MIN_DIRECT_IOU = 0.45
+SPATIAL_OWNER_MAX_CENTER_DISTANCE = 0.08
+SPATIAL_OWNER_MIN_REID = 0.55
+
+# Cannot-link is only created for clearly distinct simultaneous people.
+CANNOT_LINK_MAX_IOU = 0.05
+CANNOT_LINK_MIN_CENTER_DISTANCE = 0.08
+
+# Cameras allowed to observe the same physical person at the same time.
+# This relation MUST be symmetric. Empty sets mean that, by default, camera
+# fields of view are considered non-overlapping. Edit only this map to describe
+# the collocated/overlapping groups in the installation, for example:
+#   5: {6},
+#   6: {5},
+SIMULTANEOUS_VISIBILITY = dict()
+if not SINGLE_CHANNEL:
+    SIMULTANEOUS_VISIBILITY: dict[int, set[int]] = {
+        9: {15},
+        15: {9},
+        15: {9, 6},
+        6: {15, 8},
+        8: {6},
+
+    }
+
+
+
+# Active-identity leases and contradiction cleanup. Camera frames are processed
+# asynchronously, so observations within this tolerance are considered
+# simultaneous. A detached assignment keeps its local track alive but blocks
+# immediate creation of another PersonEntity.
+SIMULTANEOUS_CONFLICT_TOLERANCE_SECONDS = 2.5
+IDENTITY_LEASE_SECONDS = 6.5
+DETACHED_TRACK_QUARANTINE_SECONDS = 5.0
+RETAIN_ASSIGNMENT_THRESHOLD = 0.64
+REPLACE_ASSIGNMENT_THRESHOLD = 0.80
+LEASE_REPLACEMENT_MARGIN = 0.12
+IDENTITY_COMMIT_FRAMES = 3
+IDENTITY_REPLACE_FRAMES = 5
+SAME_CHANNEL_DUPLICATE_IOU = 0.30
+SAME_CHANNEL_DUPLICATE_CONTAINMENT = 0.75
+TRACK_CANNOT_LINK_TTL_SECONDS = 30.0
+
+# Tracklet construction and crop quality.
+TRACKLET_MAX_SAMPLES = 28
+TRACKLET_MIN_ASSIGN_SAMPLES = 4
+TRACKLET_MIN_NEW_PERSON_SAMPLES = 6
+# A stable local trajectory may be identified with fewer, weaker ReID samples.
+STABLE_TRACK_MIN_HITS = 10
+STABLE_TRACK_MIN_AGE_SECONDS = 2.5
+STABLE_TRACK_MIN_CONFIDENCE = 0.20
+STABLE_TRACK_MIN_ASSIGN_SAMPLES = 2
+STABLE_TRACK_MIN_NEW_PERSON_SAMPLES = 3
+# If ReID is unavailable because the person is too small or occluded, a long,
+# stable local trajectory may still receive a tracking-only provisional P#.
+TRACKING_ONLY_IDENTITY_MIN_HITS = 16
+TRACKING_ONLY_IDENTITY_MIN_AGE_SECONDS = 4.0
+TRACKING_ONLY_IDENTITY_MIN_CONFIDENCE = 0.20
+# Timeout changes the UI state only; it never creates a new identity by itself.
+TRACKLET_MAX_UNASSIGNED_SECONDS = 60.0
+TRACKLET_SAMPLE_INTERVAL_SECONDS = 0.20
+# Extraction, tracklet use, and long-term memory deliberately use different
+# quality gates. Weak crops can help continuity but never poison trusted banks.
+REID_MIN_EXTRACTION_QUALITY = 0.18
+REID_MIN_SAMPLE_QUALITY = 0.28
+REID_MIN_BANK_QUALITY = 0.58
+
+# Open-set assignment thresholds. These are intentionally distinct.
+ASSIGN_SIMILARITY_THRESHOLD = 0.74
+ASSIGN_SECOND_BEST_MARGIN = 0.055
+# Same-camera reappearance has spatial/camera evidence and can use a lower bar.
+SAME_CAMERA_REACQUIRE_THRESHOLD = 0.62
+SAME_CAMERA_REACQUIRE_MARGIN = 0.025
+STABLE_TRACK_ASSIGN_THRESHOLD = 0.70
+STABLE_TRACK_ASSIGN_MARGIN = 0.035
+# A person is only declared new when every known identity is clearly dissimilar.
+NEW_PERSON_MAX_SIMILARITY = 0.52
+
+# Prototype-bank admission and promotion.
+BANK_OWN_ADMISSION_THRESHOLD = 0.70
+BANK_COMPETITOR_MARGIN = 0.07
+BANK_REDUNDANCY_THRESHOLD = 0.94
+BANK_CANDIDATE_CLUSTER_THRESHOLD = 0.88
+BANK_PROMOTION_SUPPORT = 3
+BANK_MAX_TRUSTED_PER_CAMERA = 6
+BANK_MAX_TRUSTED_GLOBAL = 12
+BANK_MAX_CANDIDATES = 16
+BANK_UPDATE_INTERVAL_SECONDS = 0.65
+
+# Conservative entity merging. This is stricter than ordinary assignment.
+MERGE_SIMILARITY_THRESHOLD = 0.82
+MERGE_SECOND_BEST_MARGIN = 0.075
+MERGE_MIN_SUPPORTING_SAMPLES = 3
+PROVISIONAL_WINDOW_SECONDS = 20.0
+
+# Zone use is optional. With --require-zone-handover, active cross-camera merge
+# candidates must occupy reciprocal zones linked to one another.
+ZONE_BBOX_OVERLAP_MIN_FRACTION = 0.02
+HANDOVER_ZONES_PATH = Path("handover_zones.json")
+SOURCE_ZONES_PATH = Path("production_source_zones.json")
+
+# UI: two camera tiles plus status and validation tiles.
+if SINGLE_CHANNEL:
+    if len(CHANNELS) == 4:
+        MOSAIC_COLUMNS = 2
+        MOSAIC_ROWS = 2
+    else:
+        MOSAIC_COLUMNS = 1
+        MOSAIC_ROWS = 1
+else:
+    MOSAIC_COLUMNS = 4
+    MOSAIC_ROWS = 3
+TILE_WIDTH = 960
+TILE_HEIGHT = 540
+UI_WAIT_MS = 1
+WINDOW_TITLE = (
+    "Concurrent YOLO Pose + Helmet Symbol-Code ReID"
+    if HELMET_REID
+    else "Concurrent YOLO Pose Worker Pool + Async OSNet Multi-Camera ReID"
+)
+WINDOW_WIDTH = MOSAIC_COLUMNS * TILE_WIDTH
+WINDOW_HEIGHT = MOSAIC_ROWS * TILE_HEIGHT
+
+DEFAULT_LOG_PATH = Path("strong_multicam_reid_events.csv")
+SNAPSHOT_DIR = Path("strong_multicam_reid_snapshots")
+
+if torch.cuda.is_available():
+    torch.backends.cudnn.benchmark = True
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    try:
+        torch.set_float32_matmul_precision("high")
+    except Exception:
+        pass
+
+
+# =============================================================================
+# Types and data structures
+# =============================================================================
+
+Box = tuple[float, float, float, float]
+Point = tuple[float, float]
+TrackKey = tuple[int, int]  # channel, local_id
+
+
+@dataclass
+class FramePacket:
+    image: np.ndarray
+    frame_id: int
+    captured_at: float
+
+
+@dataclass(frozen=True)
+class SymbolDetection:
+    box: Box
+    confidence: float
+    class_id: int
+    class_name: str
+
+
+@dataclass(frozen=True)
+class SymbolVote:
+    bit: int
+    confidence: float
+    weight: float
+    observed_at: float
+    class_name: str
+
+
+@dataclass
+class SymbolGroupEvidence:
+    recent_votes: deque[SymbolVote] = field(
+        default_factory=lambda: deque(
+            maxlen=SYMBOL_BANK_MAX_OBSERVATIONS_PER_GROUP
+        )
+    )
+    observed_frames: int = 0
+    lifetime_plain_count: int = 0
+    lifetime_dotted_count: int = 0
+    lifetime_plain_weight: float = 0.0
+    lifetime_dotted_weight: float = 0.0
+
+    def add_frame_votes(self, votes: list[SymbolVote]) -> None:
+        if not votes:
+            return
+        self.observed_frames += 1
+        for vote in votes:
+            self.recent_votes.append(vote)
+            if vote.bit:
+                self.lifetime_dotted_count += 1
+                self.lifetime_dotted_weight += vote.weight
+            else:
+                self.lifetime_plain_count += 1
+                self.lifetime_plain_weight += vote.weight
+
+    @property
+    def recent_count(self) -> int:
+        return len(self.recent_votes)
+
+    def recent_weight(self, bit: int) -> float:
+        return float(sum(vote.weight for vote in self.recent_votes if vote.bit == bit))
+
+    def recent_count_for_bit(self, bit: int) -> int:
+        return sum(vote.bit == bit for vote in self.recent_votes)
+
+
+@dataclass(frozen=True)
+class SymbolGroupDecision:
+    group: str
+    bit: int
+    winner_share: float
+    normalized_margin: float
+    confidence: float
+    recent_count: int
+    observed_frames: int
+
+
+@dataclass
+class HelmetDetection:
+    box: Box
+    confidence: float
+    class_id: int
+    class_name: str
+    symbol_detections: list[SymbolDetection] = field(default_factory=list)
+
+
+@dataclass
+class Detection:
+    box: Box
+    confidence: float
+    embedding: Optional[np.ndarray] = None
+    quality: float = 0.0
+    # Low-confidence detections may recover a track but cannot create one.
+    can_start_new_track: bool = True
+    # Filled by LocalPersonTracker.update(). Async ReID uses this stable local
+    # trajectory key instead of trying to mutate detections from another thread.
+    assigned_local_id: Optional[int] = None
+    keypoints_xy: Optional[np.ndarray] = None
+    keypoints_conf: Optional[np.ndarray] = None
+    helmet_detections: list[HelmetDetection] = field(default_factory=list)
+
+
+@dataclass
+class EmbeddingSample:
+    embedding: np.ndarray
+    quality: float
+    captured_at: float
+    camera_id: int
+
+
+@dataclass
+class PoseDerivedPoints:
+    """Channel-local body anchors inferred from the standard COCO-17 pose."""
+
+    points: dict[str, Point] = field(default_factory=dict)
+    torso_scale: float = 1.0
+    yaw_proxy: Optional[float] = None
+    yaw_direction: int = 0
+
+    def get(self, name: str) -> Optional[Point]:
+        return self.points.get(name)
+
+
+@dataclass
+class HandBehaviorState:
+    source_contact_frames: int = 0
+    source_zone_name: str = ""
+    source_triggered_at: float = -1e9
+    source_armed_until: float = -1e9
+    concealment_target: str = ""
+    concealment_entered_at: float = -1e9
+    concealment_hit_frames: int = 0
+    last_score: int = 0
+
+    def reset_concealment(self) -> None:
+        self.concealment_target = ""
+        self.concealment_entered_at = -1e9
+        self.concealment_hit_frames = 0
+        self.last_score = 0
+
+
+@dataclass
+class LocalPersonTrack:
+    local_id: int
+    box: Box
+    confidence: float
+    first_seen_at: float
+    last_seen_at: float
+    hits: int = 1
+    misses: int = 0
+    confirmed: bool = False
+    global_id: Optional[int] = None
+    velocity: Point = (0.0, 0.0)
+    samples: deque[EmbeddingSample] = field(
+        default_factory=lambda: deque(maxlen=TRACKLET_MAX_SAMPLES)
+    )
+    last_sample_at: float = -1e9
+    last_bank_update_at: float = -1e9
+    inside_zone_names: set[str] = field(default_factory=set)
+    zone_config_version: int = -1
+    assignment_best: float = -1.0
+    assignment_second: float = -1.0
+    assignment_margin: float = 0.0
+    assignment_state: str = "collecting"
+    assignment_assigned_at: float = 0.0
+    assignment_last_confirmed_at: float = 0.0
+    assignment_similarity: float = -1.0
+    assignment_source: str = "unassigned"
+    assignment_committed: bool = False
+    assignment_confirmation_streak: int = 0
+    replacement_candidate_id: Optional[int] = None
+    replacement_candidate_streak: int = 0
+    identity_quarantine_until: float = 0.0
+    detached_from_person_id: Optional[int] = None
+    keypoints_xy: Optional[np.ndarray] = None
+    keypoints_conf: Optional[np.ndarray] = None
+    helmet_detections: list[HelmetDetection] = field(default_factory=list)
+    helmet_updated_at: float = -1e9
+    symbol_evidence: dict[str, SymbolGroupEvidence] = field(
+        default_factory=lambda: {
+            group: SymbolGroupEvidence() for group in SYMBOL_GROUPS
+        }
+    )
+    helmet_code: Optional[int] = None
+    helmet_code_bits: str = ""
+    helmet_code_confidence: float = 0.0
+    helmet_code_assigned_at: float = -1e9
+    helmet_code_candidate: Optional[int] = None
+    helmet_code_candidate_bits: str = ""
+    helmet_code_candidate_confidence: float = 0.0
+    helmet_code_candidate_streak: int = 0
+    helmet_code_revision: int = 0
+    helmet_code_logged_revision: int = 0
+    helmet_code_conflict: bool = False
+    helmet_code_last_observed_at: float = -1e9
+
+    # Channel-local temporal behavior state. The permanent review flag is also
+    # copied into PersonEntity once a global identity is available.
+    channel: int = -1
+    derived_pose: Optional[PoseDerivedPoints] = None
+    left_behavior: HandBehaviorState = field(default_factory=HandBehaviorState)
+    right_behavior: HandBehaviorState = field(default_factory=HandBehaviorState)
+    last_yaw_direction: int = 0
+    last_yaw_change_at: float = -1e9
+    last_head_scan_at: float = -1e9
+    yaw_change_times: deque[float] = field(default_factory=lambda: deque(maxlen=8))
+    behavior_flagged: bool = False
+    behavior_flagged_at: float = -1e9
+    behavior_reason: str = ""
+    behavior_score: int = 0
+    behavior_source_zone: str = ""
+    behavior_hand: str = ""
+
+    def add_sample(
+        self,
+        embedding: Optional[np.ndarray],
+        quality: float,
+        now: float,
+        channel: int,
+    ) -> None:
+        if embedding is None or quality < REID_MIN_SAMPLE_QUALITY:
+            return
+        if now - self.last_sample_at < TRACKLET_SAMPLE_INTERVAL_SECONDS:
+            return
+        self.samples.append(
+            EmbeddingSample(
+                embedding=l2_normalize(embedding),
+                quality=float(np.clip(quality, 0.0, 1.0)),
+                captured_at=now,
+                camera_id=channel,
+            )
+        )
+        self.last_sample_at = now
+
+    def query_embedding(self) -> Optional[np.ndarray]:
+        if not self.samples:
+            return None
+
+        # Keep the strongest observations so a long sequence of weak, occluded
+        # crops cannot wash out a few useful views. Blend a quality-weighted
+        # aggregate with the tracklet medoid for robustness to outliers.
+        selected = sorted(
+            self.samples,
+            key=lambda sample: (sample.quality, sample.captured_at),
+            reverse=True,
+        )[:12]
+        matrix = np.stack([sample.embedding for sample in selected])
+        weights = np.asarray(
+            [max(0.05, sample.quality) ** 2 for sample in selected],
+            dtype=np.float32,
+        )
+        weights /= max(float(weights.sum()), 1e-8)
+        aggregate = l2_normalize((matrix * weights[:, None]).sum(axis=0))
+
+        if len(selected) == 1:
+            return aggregate
+
+        similarity_matrix = np.clip(matrix @ matrix.T, -1.0, 1.0)
+        medoid_scores = similarity_matrix @ weights
+        medoid = matrix[int(np.argmax(medoid_scores))]
+        return l2_normalize(0.55 * medoid + 0.45 * aggregate)
+
+    def is_stable_for_identity(self, now: float) -> bool:
+        return (
+            self.hits >= STABLE_TRACK_MIN_HITS
+            and now - self.first_seen_at >= STABLE_TRACK_MIN_AGE_SECONDS
+            and self.confidence >= STABLE_TRACK_MIN_CONFIDENCE
+            and self.misses == 0
+        )
+
+    def is_stable_tracking_only(self, now: float) -> bool:
+        return (
+            self.hits >= TRACKING_ONLY_IDENTITY_MIN_HITS
+            and now - self.first_seen_at >= TRACKING_ONLY_IDENTITY_MIN_AGE_SECONDS
+            and self.confidence >= TRACKING_ONLY_IDENTITY_MIN_CONFIDENCE
+            and self.misses == 0
+        )
+
+    def sample_embeddings(self, min_quality: float = REID_MIN_SAMPLE_QUALITY) -> list[np.ndarray]:
+        return [
+            sample.embedding
+            for sample in self.samples
+            if sample.quality >= min_quality
+        ]
+
+    def best_sample(self) -> Optional[EmbeddingSample]:
+        return max(self.samples, key=lambda item: item.quality, default=None)
+
+    def latest_sample(
+        self,
+        min_quality: float = REID_MIN_BANK_QUALITY,
+    ) -> Optional[EmbeddingSample]:
+        for sample in reversed(self.samples):
+            if sample.quality >= min_quality:
+                return sample
+        return None
+
+    @property
+    def sample_count(self) -> int:
+        return len(self.samples)
+
+    @property
+    def mean_quality(self) -> float:
+        if not self.samples:
+            return 0.0
+        return float(np.mean([sample.quality for sample in self.samples]))
+
+
+@dataclass
+class RetiredLocalTrack:
+    track: LocalPersonTrack
+    retired_at: float
+
+
+@dataclass(frozen=True)
+class LocalRecoveryEvent:
+    reason: str
+    track: LocalPersonTrack
+    score: float
+
+
+@dataclass(frozen=True)
+class ReIDTask:
+    channel: int
+    local_id: int
+    frame_id: int
+    captured_at: float
+    quality: float
+    crop: np.ndarray
+
+
+@dataclass(frozen=True)
+class ReIDResult:
+    channel: int
+    local_id: int
+    frame_id: int
+    captured_at: float
+    quality: float
+    embedding: np.ndarray
+
+
+@dataclass(frozen=True)
+class AsyncReIDSnapshot:
+    queued: int
+    pending: int
+    completed: int
+    dropped: int
+    stale: int
+    last_batch_size: int
+    last_batch_ms: float
+
+
+@dataclass(frozen=True)
+class DetectorBatchTask:
+    worker_id: int
+    channels: tuple[int, ...]
+    packets: tuple[FramePacket, ...]
+    submitted_at: float
+
+
+@dataclass(frozen=True)
+class DetectorBatchResult:
+    worker_id: int
+    channels: tuple[int, ...]
+    packets: tuple[FramePacket, ...]
+    detections_by_channel: dict[int, list[Detection]]
+    detector_ms: float
+    finished_at: float
+    error: Optional[str] = None
+
+
+@dataclass(frozen=True)
+class DetectorWorkerSnapshot:
+    worker_id: int
+    channels: tuple[int, ...]
+    ready: bool
+    busy: bool
+    failed: bool
+    completed_batches: int
+    completed_frames: int
+    last_batch_size: int
+    last_batch_ms: float
+    average_batch_ms: float
+    error_count: int
+
+
+@dataclass(frozen=True)
+class HandoverZone:
+    channel: int
+    name: str
+    points: tuple[Point, Point, Point, Point]
+    links: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class SourceZone:
+    channel: int
+    name: str
+    points: tuple[Point, Point, Point, Point]
+
+
+@dataclass
+class Prototype:
+    embedding: np.ndarray
+    camera_id: int
+    quality: float
+    support: int
+    created_at: float
+    last_updated_at: float
+    origin_person_id: int
+    contributor_sums: dict[TrackKey, np.ndarray] = field(default_factory=dict)
+    contributor_counts: dict[TrackKey, int] = field(default_factory=dict)
+
+    def add_contribution(
+        self,
+        track_key: TrackKey,
+        embedding: np.ndarray,
+        quality: float,
+        now: float,
+        count: int = 1,
+    ) -> None:
+        count = max(1, int(count))
+        vector = l2_normalize(embedding)
+        self.contributor_sums[track_key] = (
+            self.contributor_sums.get(track_key, np.zeros_like(vector))
+            + count * vector
+        )
+        self.contributor_counts[track_key] = (
+            self.contributor_counts.get(track_key, 0) + count
+        )
+        self.quality = max(self.quality, float(quality))
+        self.last_updated_at = now
+        self.recompute()
+
+    def absorb(self, other: "Prototype") -> None:
+        for key, vector_sum in other.contributor_sums.items():
+            self.contributor_sums[key] = (
+                self.contributor_sums.get(key, np.zeros_like(vector_sum))
+                + vector_sum
+            )
+            self.contributor_counts[key] = (
+                self.contributor_counts.get(key, 0)
+                + other.contributor_counts.get(key, 0)
+            )
+        self.quality = max(self.quality, other.quality)
+        self.last_updated_at = max(self.last_updated_at, other.last_updated_at)
+        self.recompute()
+
+    def remove_contributor(self, track_key: TrackKey) -> int:
+        removed = self.contributor_counts.pop(track_key, 0)
+        self.contributor_sums.pop(track_key, None)
+        self.recompute()
+        return removed
+
+    def recompute(self) -> None:
+        self.support = sum(self.contributor_counts.values())
+        if self.support <= 0 or not self.contributor_sums:
+            return
+        total = None
+        for vector_sum in self.contributor_sums.values():
+            total = vector_sum.copy() if total is None else total + vector_sum
+        if total is not None:
+            self.embedding = l2_normalize(total)
+
+
+@dataclass
+class PersonEntity:
+    person_id: int
+    created_at: float
+    last_seen_at: float
+    state: str = "provisional"  # provisional or confirmed
+    provisional_until: float = 0.0
+    trusted_prototypes: list[Prototype] = field(default_factory=list)
+    candidate_prototypes: list[Prototype] = field(default_factory=list)
+    active_tracks: dict[TrackKey, float] = field(default_factory=dict)
+    channels: set[int] = field(default_factory=set)
+    aliases: set[int] = field(default_factory=set)
+    observations: int = 0
+    behavior_flagged: bool = False
+    behavior_flagged_at: float = -1e9
+    behavior_reason: str = ""
+    behavior_score: int = 0
+    behavior_source_channel: Optional[int] = None
+    behavior_source_zone: str = ""
+    helmet_code: Optional[int] = None
+    helmet_code_bits: str = ""
+    helmet_code_confidence: float = 0.0
+    helmet_last_channel: Optional[int] = None
+    helmet_last_local_id: Optional[int] = None
+
+
+@dataclass(frozen=True)
+class PersonAssignment:
+    person_id: Optional[int]
+    decision: str
+    best_similarity: float
+    second_similarity: float
+    margin: float
+
+
+@dataclass(frozen=True)
+class IdentityAssignment:
+    person_id: int
+    track_key: TrackKey
+    assigned_at: float
+    last_confirmed_at: float
+    reid_similarity: float
+    second_best_similarity: float
+    margin: float
+    sample_support: int
+    track_quality: float
+    track_age: float
+    source: str
+    committed: bool
+    confidence: float
+
+    @property
+    def strength(self) -> float:
+        similarity = (
+            0.35
+            if self.reid_similarity < 0.0
+            else float(np.clip((self.reid_similarity - 0.50) / 0.50, 0.0, 1.0))
+        )
+        margin_score = float(np.clip(self.margin / 0.15, 0.0, 1.0))
+        support_score = float(np.clip(self.sample_support / 8.0, 0.0, 1.0))
+        age_score = float(np.clip(self.track_age / 6.0, 0.0, 1.0))
+        source_bonus = {
+            "retired_recovery": 0.10,
+            "secondary_recovery": 0.07,
+            "spatial_recovery": 0.06,
+            "same_camera_reidentified": 0.06,
+            "recognized": 0.04,
+            "stable_track_recognized": 0.03,
+            "new_provisional": 0.00,
+            "tracking_only_provisional": -0.05,
+        }.get(self.source, 0.0)
+        score = (
+            0.40 * similarity
+            + 0.20 * margin_score
+            + 0.15 * self.track_quality
+            + 0.15 * support_score
+            + 0.10 * age_score
+            + source_bonus
+            + (0.05 if self.committed else 0.0)
+        )
+        return float(np.clip(score, 0.0, 1.0))
+
+
+@dataclass
+class MergeRecord:
+    timestamp: float
+    canonical_person_id: int
+    absorbed_person_id: int
+    similarity: float
+    margin: float
+    support: int
+    reason: str
+
+
+@dataclass
+class ChannelSnapshot:
+    channel: int
+    status: str
+    frame: Optional[np.ndarray]
+    frame_id: int
+    processed_frame: Optional[np.ndarray]
+    processed_frame_id: int
+    visible_people: int
+    confirmed_people: int
+    inference_ms: float
+    updated_at: float
+    pending_frames: int
+    dropped_frames: int
+    capture_fps: float
+    processed_fps: float
+    motion_score: float
+    motion_active: bool
+    scheduler_skipped_frames: int
+
+
+# =============================================================================
+# Torchreid embedding extractor
+# =============================================================================
+
+
+class TorchreidEmbedder:
+    def __init__(
+        self,
+        model_name: str,
+        weights_path: Path,
+        device: str,
+        batch_size: int = REID_BATCH_SIZE,
+    ) -> None:
+        if not weights_path.is_file():
+            raise FileNotFoundError(
+                f"ReID checkpoint not found: {weights_path}. "
+                "Pass --reid-weights /path/to/a Torchreid OSNet checkpoint."
+            )
+        try:
+            from torchreid.utils import FeatureExtractor
+        except Exception as error:
+            raise RuntimeError(
+                "Torchreid is required. Install the official deep-person-reid package."
+            ) from error
+
+        self.batch_size = max(1, int(batch_size))
+        self.extractor = FeatureExtractor(
+            model_name=model_name,
+            model_path=str(weights_path),
+            image_size=(REID_IMAGE_HEIGHT, REID_IMAGE_WIDTH),
+            device=device,
+            verbose=True,
+        )
+
+    def extract(self, rgb_crops: list[np.ndarray]) -> list[np.ndarray]:
+        if not rgb_crops:
+            return []
+
+        output: list[np.ndarray] = []
+        with torch.inference_mode():
+            for start_index in range(0, len(rgb_crops), self.batch_size):
+                crop_batch = rgb_crops[start_index:start_index + self.batch_size]
+                features = self.extractor(crop_batch)
+                if isinstance(features, torch.Tensor):
+                    matrix = features.detach().float().cpu().numpy()
+                else:
+                    matrix = np.asarray(features, dtype=np.float32)
+                if matrix.ndim != 2 or matrix.shape[0] != len(crop_batch):
+                    raise RuntimeError(
+                        f"Unexpected ReID output shape {matrix.shape}; "
+                        f"expected ({len(crop_batch)}, embedding_dim)."
+                    )
+                output.extend(l2_normalize(row) for row in matrix)
+        return output
+
+
+
+class AsyncReIDPipeline:
+    """Bounded asynchronous OSNet worker.
+
+    Only this worker calls Torchreid. The detector/tracker thread submits RGB
+    crops and later drains completed embeddings, so tracker and registry state
+    continue to have a single writer.
+    """
+
+    def __init__(
+        self,
+        embedder: TorchreidEmbedder,
+        task_queue_size: int = REID_TASK_QUEUE_SIZE,
+        result_queue_size: int = REID_RESULT_QUEUE_SIZE,
+        gather_seconds: float = REID_WORKER_GATHER_SECONDS,
+        result_max_age_seconds: float = REID_RESULT_MAX_AGE_SECONDS,
+    ) -> None:
+        self.embedder = embedder
+        self.task_queue: queue.Queue[ReIDTask] = queue.Queue(
+            maxsize=max(1, int(task_queue_size))
+        )
+        self.result_queue: queue.Queue[ReIDResult] = queue.Queue(
+            maxsize=max(1, int(result_queue_size))
+        )
+        self.gather_seconds = max(0.0, float(gather_seconds))
+        self.result_max_age_seconds = max(0.1, float(result_max_age_seconds))
+        self.pending_lock = threading.Lock()
+        self.pending_tracks: set[TrackKey] = set()
+        self.stats_lock = threading.Lock()
+        self.completed = 0
+        self.dropped = 0
+        self.stale = 0
+        self.last_batch_size = 0
+        self.last_batch_ms = 0.0
+        self.thread: Optional[threading.Thread] = None
+
+    def start(self, stop_event: threading.Event) -> None:
+        if self.thread is not None and self.thread.is_alive():
+            return
+        self.thread = threading.Thread(
+            target=self._worker,
+            args=(stop_event,),
+            name="AsyncOSNetWorker",
+            daemon=True,
+        )
+        self.thread.start()
+
+    def join(self, timeout: float = 3.0) -> None:
+        if self.thread is not None:
+            self.thread.join(timeout=timeout)
+
+    def is_pending(self, track_key: TrackKey) -> bool:
+        with self.pending_lock:
+            return track_key in self.pending_tracks
+
+    def submit(self, task: ReIDTask) -> bool:
+        track_key = (task.channel, task.local_id)
+        with self.pending_lock:
+            if track_key in self.pending_tracks:
+                return False
+            self.pending_tracks.add(track_key)
+        try:
+            self.task_queue.put_nowait(task)
+            return True
+        except queue.Full:
+            with self.pending_lock:
+                self.pending_tracks.discard(track_key)
+            with self.stats_lock:
+                self.dropped += 1
+            return False
+
+    def _finish_pending(self, track_key: TrackKey) -> None:
+        with self.pending_lock:
+            self.pending_tracks.discard(track_key)
+
+    def _worker(self, stop_event: threading.Event) -> None:
+        while not stop_event.is_set() or not self.task_queue.empty():
+            try:
+                first = self.task_queue.get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            tasks = [first]
+            gather_deadline = perf_counter() + self.gather_seconds
+            while len(tasks) < self.embedder.batch_size:
+                remaining = gather_deadline - perf_counter()
+                if remaining <= 0.0:
+                    break
+                try:
+                    tasks.append(self.task_queue.get(timeout=remaining))
+                except queue.Empty:
+                    break
+
+            started = perf_counter()
+            try:
+                embeddings = self.embedder.extract([task.crop for task in tasks])
+            except Exception as error:
+                print(f"[ASYNC REID ERROR] {error}")
+                for task in tasks:
+                    self._finish_pending((task.channel, task.local_id))
+                    self.task_queue.task_done()
+                stop_event.wait(0.05)
+                continue
+
+            batch_ms = (perf_counter() - started) * 1000.0
+            for task, embedding in zip(tasks, embeddings):
+                result = ReIDResult(
+                    channel=task.channel,
+                    local_id=task.local_id,
+                    frame_id=task.frame_id,
+                    captured_at=task.captured_at,
+                    quality=task.quality,
+                    embedding=embedding,
+                )
+                try:
+                    self.result_queue.put_nowait(result)
+                except queue.Full:
+                    self._finish_pending((task.channel, task.local_id))
+                    with self.stats_lock:
+                        self.dropped += 1
+                self.task_queue.task_done()
+
+            with self.stats_lock:
+                self.last_batch_size = len(tasks)
+                self.last_batch_ms = batch_ms
+
+    def drain_results(
+        self,
+        trackers: dict[int, "LocalPersonTracker"],
+        now: float,
+        max_results: int = 512,
+    ) -> tuple[int, int]:
+        applied = 0
+        stale = 0
+        for _ in range(max_results):
+            try:
+                result = self.result_queue.get_nowait()
+            except queue.Empty:
+                break
+
+            track_key = (result.channel, result.local_id)
+            self._finish_pending(track_key)
+            tracker = trackers.get(result.channel)
+            track = None if tracker is None else tracker.find_track(result.local_id)
+            too_old = now - result.captured_at > self.result_max_age_seconds
+            if track is None or too_old:
+                stale += 1
+            else:
+                track.add_sample(
+                    result.embedding,
+                    result.quality,
+                    result.captured_at,
+                    result.channel,
+                )
+                applied += 1
+            self.result_queue.task_done()
+
+        if applied or stale:
+            with self.stats_lock:
+                self.completed += applied
+                self.stale += stale
+        return applied, stale
+
+    def snapshot(self) -> AsyncReIDSnapshot:
+        with self.pending_lock:
+            pending = len(self.pending_tracks)
+        with self.stats_lock:
+            return AsyncReIDSnapshot(
+                queued=self.task_queue.qsize(),
+                pending=pending,
+                completed=self.completed,
+                dropped=self.dropped,
+                stale=self.stale,
+                last_batch_size=self.last_batch_size,
+                last_batch_ms=self.last_batch_ms,
+            )
+
+class DisabledReIDPipeline:
+    """No-op replacement used by HELMET_REID mode.
+
+    It preserves the coordinator/UI interface without constructing Torchreid,
+    allocating an OSNet model, starting an embedding thread, or accepting crops.
+    """
+
+    def start(self, stop_event: threading.Event) -> None:
+        del stop_event
+
+    def join(self, timeout: float = 3.0) -> None:
+        del timeout
+
+    def is_pending(self, track_key: TrackKey) -> bool:
+        del track_key
+        return False
+
+    def submit(self, task: ReIDTask) -> bool:
+        del task
+        return False
+
+    def drain_results(
+        self,
+        trackers: dict[int, "LocalPersonTracker"],
+        now: float,
+        max_results: int = 512,
+    ) -> tuple[int, int]:
+        del trackers, now, max_results
+        return 0, 0
+
+    def snapshot(self) -> AsyncReIDSnapshot:
+        return AsyncReIDSnapshot(
+            queued=0,
+            pending=0,
+            completed=0,
+            dropped=0,
+            stale=0,
+            last_batch_size=0,
+            last_batch_ms=0.0,
+        )
+
+
+ReIDPipeline = AsyncReIDPipeline | DisabledReIDPipeline
+
+
+# =============================================================================
+# Zone configuration
+# =============================================================================
+
+
+class HandoverZoneConfig:
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.RLock()
+        self.version = 0
+        self.zones_by_channel: dict[int, tuple[HandoverZone, ...]] = {
+            channel: tuple() for channel in CHANNELS
+        }
+        self.missing_reciprocal_links: tuple[str, ...] = tuple()
+        self.config_errors: tuple[str, ...] = tuple()
+        self.ensure_template()
+        self.reload()
+
+    def ensure_template(self) -> None:
+        if self.path.exists():
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"channels": {str(channel): [] for channel in CHANNELS}}
+        self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"[ZONES] Created template: {self.path.resolve()}")
+
+    @staticmethod
+    def _parse_zone(channel: int, raw: object, index: int) -> HandoverZone:
+        if not isinstance(raw, dict):
+            raise ValueError(f"ch{channel} zone #{index} must be an object")
+        name = str(raw.get("name", f"zone_{index + 1}")).strip()
+        raw_points = raw.get("points")
+        if not isinstance(raw_points, list) or len(raw_points) != 4:
+            raise ValueError(f"ch{channel}/{name}: points must contain four [x,y] pairs")
+        points: list[Point] = []
+        for raw_point in raw_points:
+            if not isinstance(raw_point, list) or len(raw_point) != 2:
+                raise ValueError(f"ch{channel}/{name}: every point must be [x,y]")
+            x, y = float(raw_point[0]), float(raw_point[1])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError(f"ch{channel}/{name}: point {(x, y)} is outside [0,1]")
+            points.append((x, y))
+        contour = np.asarray(points, dtype=np.float32).reshape((-1, 1, 2))
+        if not cv2.isContourConvex(contour) or abs(float(cv2.contourArea(contour))) < 1e-6:
+            raise ValueError(f"ch{channel}/{name}: polygon must be convex and non-zero")
+        raw_links = raw.get("links", [])
+        if not isinstance(raw_links, list):
+            raise ValueError(f"ch{channel}/{name}: links must be a list")
+        links: list[int] = []
+        for value in raw_links:
+            target = int(value)
+            if target not in CHANNELS:
+                raise ValueError(f"ch{channel}/{name}: channel {target} is not configured")
+            if target == channel:
+                raise ValueError(f"ch{channel}/{name}: self-links are not allowed")
+            if target not in links:
+                links.append(target)
+        return HandoverZone(
+            channel=channel,
+            name=name,
+            points=(points[0], points[1], points[2], points[3]),
+            links=tuple(links),
+        )
+
+    def reload(self) -> None:
+        errors: list[str] = []
+        parsed: dict[int, list[HandoverZone]] = {channel: [] for channel in CHANNELS}
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            channel_payload = payload.get("channels", payload)
+            if not isinstance(channel_payload, dict):
+                raise ValueError("top-level 'channels' must be an object")
+            for channel in CHANNELS:
+                raw_zones = channel_payload.get(str(channel), [])
+                if not isinstance(raw_zones, list):
+                    errors.append(f"ch{channel}: zones must be a list")
+                    continue
+                names: set[str] = set()
+                for index, raw_zone in enumerate(raw_zones):
+                    try:
+                        zone = self._parse_zone(channel, raw_zone, index)
+                    except Exception as error:
+                        errors.append(str(error))
+                        continue
+                    if zone.name in names:
+                        errors.append(f"ch{channel}: duplicate zone '{zone.name}'")
+                        continue
+                    names.add(zone.name)
+                    parsed[channel].append(zone)
+        except Exception as error:
+            errors.append(f"Could not load {self.path}: {error}")
+
+        missing: list[str] = []
+        for source_channel, zones in parsed.items():
+            for zone in zones:
+                for target_channel in zone.links:
+                    reverse_exists = any(
+                        source_channel in reverse.links
+                        for reverse in parsed[target_channel]
+                    )
+                    if not reverse_exists:
+                        missing.append(
+                            f"ch{source_channel}/{zone.name}->ch{target_channel}: missing reverse link"
+                        )
+
+        with self.lock:
+            self.zones_by_channel = {
+                channel: tuple(zones) for channel, zones in parsed.items()
+            }
+            self.missing_reciprocal_links = tuple(missing)
+            self.config_errors = tuple(errors)
+            self.version += 1
+
+        print(
+            f"[ZONES] loaded={sum(len(v) for v in parsed.values())} "
+            f"errors={len(errors)} missing_reverse={len(missing)}"
+        )
+        for message in errors:
+            print(f"[ZONE ERROR] {message}")
+        for message in missing:
+            print(f"[ZONE WARNING] {message}")
+
+    def snapshot(self) -> tuple[int, dict[int, tuple[HandoverZone, ...]], tuple[str, ...], tuple[str, ...]]:
+        with self.lock:
+            return (
+                self.version,
+                dict(self.zones_by_channel),
+                self.missing_reciprocal_links,
+                self.config_errors,
+            )
+
+    def zones_for_channel(self, channel: int) -> tuple[HandoverZone, ...]:
+        with self.lock:
+            return self.zones_by_channel.get(channel, tuple())
+
+    def effective_links(self, zone: HandoverZone) -> tuple[int, ...]:
+        with self.lock:
+            return tuple(
+                target
+                for target in zone.links
+                if any(
+                    zone.channel in reverse.links
+                    for reverse in self.zones_by_channel.get(target, tuple())
+                )
+            )
+
+
+
+class SourceZoneConfig:
+    """Channel-wise production/source polygons stored separately from handover zones."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.RLock()
+        self.version = 0
+        self.zones_by_channel: dict[int, tuple[SourceZone, ...]] = {
+            channel: tuple() for channel in CHANNELS
+        }
+        self.config_errors: tuple[str, ...] = tuple()
+        self.ensure_template()
+        self.reload()
+
+    def ensure_template(self) -> None:
+        if self.path.exists():
+            return
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {"channels": {str(channel): [] for channel in CHANNELS}}
+        self.path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        print(f"[SOURCE ZONES] Created template: {self.path.resolve()}")
+
+    @staticmethod
+    def _parse_zone(channel: int, raw: object, index: int) -> SourceZone:
+        if not isinstance(raw, dict):
+            raise ValueError(f"ch{channel} source zone #{index} must be an object")
+        name = str(raw.get("name", f"source_{index + 1}")).strip()
+        raw_points = raw.get("points")
+        if not isinstance(raw_points, list) or len(raw_points) != 4:
+            raise ValueError(
+                f"ch{channel}/{name}: points must contain four [x,y] pairs"
+            )
+        points: list[Point] = []
+        for raw_point in raw_points:
+            if not isinstance(raw_point, list) or len(raw_point) != 2:
+                raise ValueError(
+                    f"ch{channel}/{name}: every point must be [x,y]"
+                )
+            x, y = float(raw_point[0]), float(raw_point[1])
+            if not (0.0 <= x <= 1.0 and 0.0 <= y <= 1.0):
+                raise ValueError(
+                    f"ch{channel}/{name}: point {(x, y)} is outside [0,1]"
+                )
+            points.append((x, y))
+        contour = np.asarray(points, dtype=np.float32).reshape((-1, 1, 2))
+        if (
+            not cv2.isContourConvex(contour)
+            or abs(float(cv2.contourArea(contour))) < 1e-6
+        ):
+            raise ValueError(
+                f"ch{channel}/{name}: polygon must be convex and non-zero"
+            )
+        return SourceZone(
+            channel=channel,
+            name=name,
+            points=(points[0], points[1], points[2], points[3]),
+        )
+
+    def reload(self) -> None:
+        errors: list[str] = []
+        parsed: dict[int, list[SourceZone]] = {
+            channel: [] for channel in CHANNELS
+        }
+        try:
+            payload = json.loads(self.path.read_text(encoding="utf-8"))
+            channel_payload = payload.get("channels", payload)
+            if not isinstance(channel_payload, dict):
+                raise ValueError("top-level 'channels' must be an object")
+            for channel in CHANNELS:
+                raw_zones = channel_payload.get(str(channel), [])
+                if not isinstance(raw_zones, list):
+                    errors.append(f"ch{channel}: source zones must be a list")
+                    continue
+                names: set[str] = set()
+                for index, raw_zone in enumerate(raw_zones):
+                    try:
+                        zone = self._parse_zone(channel, raw_zone, index)
+                    except Exception as error:
+                        errors.append(str(error))
+                        continue
+                    if zone.name in names:
+                        errors.append(
+                            f"ch{channel}: duplicate source zone '{zone.name}'"
+                        )
+                        continue
+                    names.add(zone.name)
+                    parsed[channel].append(zone)
+        except Exception as error:
+            errors.append(f"Could not load {self.path}: {error}")
+
+        with self.lock:
+            self.zones_by_channel = {
+                channel: tuple(zones) for channel, zones in parsed.items()
+            }
+            self.config_errors = tuple(errors)
+            self.version += 1
+
+        print(
+            f"[SOURCE ZONES] loaded={sum(len(v) for v in parsed.values())} "
+            f"errors={len(errors)}"
+        )
+        for message in errors:
+            print(f"[SOURCE ZONE ERROR] {message}")
+
+    def zones_for_channel(self, channel: int) -> tuple[SourceZone, ...]:
+        with self.lock:
+            return self.zones_by_channel.get(channel, tuple())
+
+    def snapshot(
+        self,
+    ) -> tuple[int, dict[int, tuple[SourceZone, ...]], tuple[str, ...]]:
+        with self.lock:
+            return self.version, dict(self.zones_by_channel), self.config_errors
+
+
+# =============================================================================
+# Thread-safe camera state
+# =============================================================================
+
+
+class ChannelState:
+    def __init__(self, channel: int, frame_queue_size: int = CAPTURE_FRAME_QUEUE_SIZE) -> None:
+        self.channel = channel
+        self.lock = threading.Lock()
+        self.status = "Starting"
+        self.frame_id = 0
+        self.latest_frame: Optional[np.ndarray] = None
+        self.latest_frame_at = 0.0
+        self.frame_queue: deque[FramePacket] = deque(
+            maxlen=max(1, int(frame_queue_size))
+        )
+        self.dropped_frames = 0
+        self.capture_timestamps: deque[float] = deque(maxlen=120)
+        self.processed_timestamps: deque[float] = deque(maxlen=120)
+        self.motion_preview: Optional[np.ndarray] = None
+        self.motion_score = 0.0
+        self.motion_active_until = 0.0
+        self.motion_frame_counter = 0
+        self.last_scheduled_at = -1e9
+        self.scheduler_skipped_frames = 0
+        self.processed_frame_id = -1
+        self.processed_frame: Optional[np.ndarray] = None
+        self.visible_people = 0
+        self.confirmed_people = 0
+        self.inference_ms = 0.0
+        self.updated_at = perf_counter()
+
+    @staticmethod
+    def _rate(timestamps: deque[float]) -> float:
+        if len(timestamps) < 2:
+            return 0.0
+        duration = timestamps[-1] - timestamps[0]
+        if duration <= 1e-6:
+            return 0.0
+        return float((len(timestamps) - 1) / duration)
+
+    def set_status(self, status: str) -> None:
+        with self.lock:
+            self.status = status
+            self.updated_at = perf_counter()
+
+    def set_frame(self, frame: np.ndarray) -> None:
+        now = perf_counter()
+
+        # Motion analysis runs outside the state lock. The preview is tiny, and
+        # evaluating every MOTION_ANALYSIS_STRIDE-th frame is enough to wake the
+        # detector scheduler for fast movement without adding meaningful GPU
+        # work or holding the capture-state lock during OpenCV operations.
+        motion_preview: Optional[np.ndarray] = None
+        with self.lock:
+            self.motion_frame_counter += 1
+            analyze_motion = (
+                self.motion_frame_counter % max(1, MOTION_ANALYSIS_STRIDE) == 0
+            )
+            previous_preview = self.motion_preview
+        if analyze_motion:
+            frame_height, frame_width = frame.shape[:2]
+            preview_width = min(MOTION_ANALYSIS_WIDTH, max(1, frame_width))
+            preview_height = max(
+                1, int(round(frame_height * preview_width / max(1, frame_width)))
+            )
+            motion_preview = cv2.resize(
+                frame,
+                (preview_width, preview_height),
+                interpolation=cv2.INTER_AREA,
+            )
+            motion_preview = cv2.cvtColor(motion_preview, cv2.COLOR_BGR2GRAY)
+            motion_preview = cv2.GaussianBlur(motion_preview, (5, 5), 0)
+
+        with self.lock:
+            if motion_preview is not None:
+                if previous_preview is not None and previous_preview.shape == motion_preview.shape:
+                    difference = cv2.absdiff(previous_preview, motion_preview)
+                    changed = difference >= MOTION_PIXEL_THRESHOLD
+                    raw_motion = float(np.count_nonzero(changed) / max(1, changed.size))
+                    self.motion_score = (
+                        MOTION_SCORE_ALPHA * raw_motion
+                        + (1.0 - MOTION_SCORE_ALPHA) * self.motion_score
+                    )
+                    if raw_motion >= MOTION_ACTIVE_RATIO:
+                        self.motion_active_until = max(
+                            self.motion_active_until,
+                            now + MOTION_ACTIVE_HOLD_SECONDS,
+                        )
+                else:
+                    self.motion_score = max(self.motion_score, MOTION_ACTIVE_RATIO)
+                    self.motion_active_until = now + MOTION_ACTIVE_HOLD_SECONDS
+                self.motion_preview = motion_preview
+
+            self.frame_id += 1
+            self.latest_frame = frame
+            self.latest_frame_at = now
+            self.capture_timestamps.append(now)
+            if len(self.frame_queue) == self.frame_queue.maxlen:
+                # deque(maxlen=...) would silently discard the oldest packet;
+                # count that event so overload is visible in the UI.
+                self.dropped_frames += 1
+            self.frame_queue.append(
+                FramePacket(image=frame, frame_id=self.frame_id, captured_at=now)
+            )
+            self.updated_at = now
+
+    def scheduling_info(self, now: float) -> tuple[int, float, bool, float, float]:
+        with self.lock:
+            return (
+                len(self.frame_queue),
+                self.motion_score,
+                now <= self.motion_active_until,
+                self.last_scheduled_at,
+                self.latest_frame_at,
+            )
+
+    def get_latest_frame(self, now: Optional[float] = None) -> Optional[FramePacket]:
+        with self.lock:
+            if not self.frame_queue:
+                return None
+            # Live analytics values freshness over processing an old backlog.
+            # Keep the newest packet and explicitly count scheduler-discarded
+            # packets separately from capture-queue overflow.
+            skipped = max(0, len(self.frame_queue) - 1)
+            packet = self.frame_queue[-1]
+            self.frame_queue.clear()
+            self.scheduler_skipped_frames += skipped
+            self.last_scheduled_at = perf_counter() if now is None else now
+            return packet
+
+    def get_next_frame(self) -> Optional[FramePacket]:
+        with self.lock:
+            if not self.frame_queue:
+                return None
+            # Frames returned by cv2.VideoCapture.read() are not mutated after
+            # publication, so transferring the array reference avoids a costly
+            # full-frame copy on every inference cycle.
+            return self.frame_queue.popleft()
+
+    def set_processed(
+        self,
+        frame: np.ndarray,
+        source_frame_id: int,
+        visible_people: int,
+        confirmed_people: int,
+        inference_ms: float,
+    ) -> None:
+        now = perf_counter()
+        with self.lock:
+            if source_frame_id < self.processed_frame_id:
+                return
+            self.processed_frame = frame
+            self.processed_frame_id = source_frame_id
+            self.visible_people = visible_people
+            self.confirmed_people = confirmed_people
+            self.inference_ms = inference_ms
+            self.processed_timestamps.append(now)
+            self.updated_at = now
+
+    def snapshot(self) -> ChannelSnapshot:
+        with self.lock:
+            # The arrays are immutable after publication and replaced atomically,
+            # so references are sufficient for display and avoid ten large copies
+            # on every UI refresh.
+            return ChannelSnapshot(
+                channel=self.channel,
+                status=self.status,
+                frame=self.latest_frame,
+                frame_id=self.frame_id,
+                processed_frame=self.processed_frame,
+                processed_frame_id=self.processed_frame_id,
+                visible_people=self.visible_people,
+                confirmed_people=self.confirmed_people,
+                inference_ms=self.inference_ms,
+                updated_at=self.updated_at,
+                pending_frames=len(self.frame_queue),
+                dropped_frames=self.dropped_frames,
+                capture_fps=self._rate(self.capture_timestamps),
+                processed_fps=self._rate(self.processed_timestamps),
+                motion_score=self.motion_score,
+                motion_active=perf_counter() <= self.motion_active_until,
+                scheduler_skipped_frames=self.scheduler_skipped_frames,
+            )
+
+
+# =============================================================================
+# Logging
+# =============================================================================
+
+
+class EventLogger:
+    FIELDNAMES = [
+        "timestamp", "event", "person_id", "channel", "local_id",
+        "other_person_id", "other_channel", "other_local_id",
+        "best_similarity", "second_similarity", "margin", "quality",
+        "confidence", "details",
+    ]
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.lock = threading.Lock()
+        self.recent_messages: deque[str] = deque(maxlen=10)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self.path.exists() or self.path.stat().st_size == 0:
+            with self.path.open("w", newline="", encoding="utf-8") as handle:
+                csv.DictWriter(handle, fieldnames=self.FIELDNAMES).writeheader()
+
+    def log(
+        self,
+        event: str,
+        person_id: Optional[int],
+        channel: int,
+        local_id: int,
+        *,
+        other_person_id: Optional[int] = None,
+        other_channel: Optional[int] = None,
+        other_local_id: Optional[int] = None,
+        best_similarity: Optional[float] = None,
+        second_similarity: Optional[float] = None,
+        margin: Optional[float] = None,
+        quality: Optional[float] = None,
+        confidence: float = 0.0,
+        details: str = "",
+    ) -> None:
+        timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+        row = {
+            "timestamp": timestamp,
+            "event": event,
+            "person_id": "" if person_id is None else person_id,
+            "channel": channel,
+            "local_id": local_id,
+            "other_person_id": "" if other_person_id is None else other_person_id,
+            "other_channel": "" if other_channel is None else other_channel,
+            "other_local_id": "" if other_local_id is None else other_local_id,
+            "best_similarity": "" if best_similarity is None else f"{best_similarity:.5f}",
+            "second_similarity": "" if second_similarity is None else f"{second_similarity:.5f}",
+            "margin": "" if margin is None else f"{margin:.5f}",
+            "quality": "" if quality is None else f"{quality:.5f}",
+            "confidence": f"{confidence:.5f}",
+            "details": details,
+        }
+        pid_text = "P?" if person_id is None else f"P{person_id}"
+        message = f"{event} {pid_text} ch{channel}/L{local_id}"
+        if best_similarity is not None:
+            message += f" s={best_similarity:.3f}"
+        if margin is not None:
+            message += f" m={margin:.3f}"
+        if details:
+            message += f" {details}"
+        with self.lock:
+            with self.path.open("a", newline="", encoding="utf-8") as handle:
+                csv.DictWriter(handle, fieldnames=self.FIELDNAMES).writerow(row)
+            self.recent_messages.appendleft(message)
+        print(f"[{timestamp}] {message}")
+
+    def recent(self, count: int = 6) -> list[str]:
+        with self.lock:
+            return list(self.recent_messages)[:count]
+
+# =============================================================================
+# Geometry, quality, and embedding helpers
+# =============================================================================
+
+
+def l2_normalize(vector: np.ndarray) -> np.ndarray:
+    vector = np.asarray(vector, dtype=np.float32).reshape(-1)
+    norm = float(np.linalg.norm(vector))
+    if norm < 1e-8:
+        return vector
+    return vector / norm
+
+
+def cosine_similarity(first: np.ndarray, second: np.ndarray) -> float:
+    return float(np.clip(np.dot(l2_normalize(first), l2_normalize(second)), -1.0, 1.0))
+
+
+def topk_mean(values: list[float], k: int = 3) -> float:
+    if not values:
+        return -1.0
+    values = sorted(values, reverse=True)
+    return float(np.mean(values[: min(k, len(values))]))
+
+
+def box_iou(first: Box, second: Box) -> float:
+    ax1, ay1, ax2, ay2 = first
+    bx1, by1, bx2, by2 = second
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
+    intersection = iw * ih
+    if intersection <= 0.0:
+        return 0.0
+    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    union = area_a + area_b - intersection
+    return intersection / union if union > 0 else 0.0
+
+
+def box_area(box: Box) -> float:
+    x1, y1, x2, y2 = box
+    return max(0.0, x2 - x1) * max(0.0, y2 - y1)
+
+
+def box_intersection_area(first: Box, second: Box) -> float:
+    ax1, ay1, ax2, ay2 = first
+    bx1, by1, bx2, by2 = second
+    return max(0.0, min(ax2, bx2) - max(ax1, bx1)) * max(
+        0.0, min(ay2, by2) - max(ay1, by1)
+    )
+
+
+def smaller_box_containment(first: Box, second: Box) -> float:
+    smaller = min(box_area(first), box_area(second))
+    if smaller <= 1e-8:
+        return 0.0
+    return box_intersection_area(first, second) / smaller
+
+
+def cameras_can_share_person(first_channel: int, second_channel: int) -> bool:
+    if first_channel == second_channel:
+        return False
+    return (
+        second_channel in SIMULTANEOUS_VISIBILITY.get(first_channel, set())
+        and first_channel in SIMULTANEOUS_VISIBILITY.get(second_channel, set())
+    )
+
+
+def validate_simultaneous_visibility() -> list[str]:
+    errors: list[str] = []
+    for channel in CHANNELS:
+        for other in SIMULTANEOUS_VISIBILITY.get(channel, set()):
+            if other not in CHANNELS:
+                errors.append(f"ch{channel} references unconfigured ch{other}")
+            elif other == channel:
+                errors.append(f"ch{channel} cannot be simultaneous with itself")
+            elif channel not in SIMULTANEOUS_VISIBILITY.get(other, set()):
+                errors.append(f"ch{channel}<->ch{other} is not symmetric")
+    return errors
+
+
+def box_center(box: Box) -> Point:
+    x1, y1, x2, y2 = box
+    return 0.5 * (x1 + x2), 0.5 * (y1 + y2)
+
+
+def normalized_center_distance(first: Box, second: Box, width: int, height: int) -> float:
+    first_center = box_center(first)
+    second_center = box_center(second)
+    diagonal = max(1.0, math.hypot(width, height))
+    return math.hypot(
+        first_center[0] - second_center[0],
+        first_center[1] - second_center[1],
+    ) / diagonal
+
+
+def translate_box(box: Box, dx: float, dy: float) -> Box:
+    x1, y1, x2, y2 = box
+    return x1 + dx, y1 + dy, x2 + dx, y2 + dy
+
+
+def expanded_box(box: Box, scale: float) -> Box:
+    x1, y1, x2, y2 = box
+    center_x = 0.5 * (x1 + x2)
+    center_y = 0.5 * (y1 + y2)
+    half_width = 0.5 * max(1.0, x2 - x1) * scale
+    half_height = 0.5 * max(1.0, y2 - y1) * scale
+    return (
+        center_x - half_width,
+        center_y - half_height,
+        center_x + half_width,
+        center_y + half_height,
+    )
+
+
+def box_intersection_over_smaller(first: Box, second: Box) -> float:
+    ax1, ay1, ax2, ay2 = first
+    bx1, by1, bx2, by2 = second
+    intersection_width = max(0.0, min(ax2, bx2) - max(ax1, bx1))
+    intersection_height = max(0.0, min(ay2, by2) - max(ay1, by1))
+    intersection = intersection_width * intersection_height
+    first_area = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
+    second_area = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
+    smaller = min(first_area, second_area)
+    return intersection / smaller if smaller > 0.0 else 0.0
+
+
+def suppress_duplicate_people(detections: list[Detection]) -> list[Detection]:
+    ordered = sorted(detections, key=lambda item: item.confidence, reverse=True)
+    retained: list[Detection] = []
+    for detection in ordered:
+        duplicate = False
+        for existing in retained:
+            if box_iou(detection.box, existing.box) >= DUPLICATE_PERSON_IOU_THRESHOLD:
+                duplicate = True
+                break
+            if (
+                box_intersection_over_smaller(detection.box, existing.box)
+                >= DUPLICATE_PERSON_CONTAINMENT_THRESHOLD
+            ):
+                duplicate = True
+                break
+        if not duplicate:
+            retained.append(detection)
+    return retained
+
+
+def clip_box(box: Box, width: int, height: int) -> tuple[int, int, int, int]:
+    x1, y1, x2, y2 = box
+    return (
+        int(np.clip(round(x1), 0, max(0, width - 1))),
+        int(np.clip(round(y1), 0, max(0, height - 1))),
+        int(np.clip(round(x2), 1, max(1, width))),
+        int(np.clip(round(y2), 1, max(1, height))),
+    )
+
+
+def crop_sharpness(crop: np.ndarray) -> float:
+    if crop.size == 0:
+        return 0.0
+    gray = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    variance = float(cv2.Laplacian(gray, cv2.CV_32F).var())
+    return float(np.clip(math.log1p(variance) / math.log1p(500.0), 0.0, 1.0))
+
+
+def detection_quality(
+    frame: np.ndarray,
+    detection: Detection,
+    all_boxes: list[Box],
+) -> float:
+    height, width = frame.shape[:2]
+    x1, y1, x2, y2 = clip_box(detection.box, width, height)
+    box_width, box_height = x2 - x1, y2 - y1
+    if box_width <= 0 or box_height <= 0:
+        return 0.0
+
+    crop = frame[y1:y2, x1:x2]
+    size_score = min(1.0, box_height / 220.0) * min(1.0, box_width / 85.0)
+    edge_distance = min(x1, y1, width - x2, height - y2)
+    edge_score = float(np.clip(edge_distance / max(12.0, 0.03 * min(width, height)), 0.0, 1.0))
+    sharpness_score = crop_sharpness(crop)
+    max_overlap = 0.0
+    for other in all_boxes:
+        if other is detection.box:
+            continue
+        max_overlap = max(max_overlap, box_iou(detection.box, other))
+    non_overlap_score = 1.0 - float(np.clip(max_overlap / 0.65, 0.0, 1.0))
+
+    return float(np.clip(
+        0.30 * detection.confidence
+        + 0.25 * size_score
+        + 0.20 * sharpness_score
+        + 0.15 * edge_score
+        + 0.10 * non_overlap_score,
+        0.0,
+        1.0,
+    ))
+
+
+def extract_reid_crop(frame: np.ndarray, box: Box) -> Optional[np.ndarray]:
+    frame_height, frame_width = frame.shape[:2]
+    x1, y1, x2, y2 = clip_box(box, frame_width, frame_height)
+    box_width, box_height = x2 - x1, y2 - y1
+    if box_width < REID_MIN_BOX_WIDTH or box_height < REID_MIN_BOX_HEIGHT:
+        return None
+    margin = int(round(REID_HORIZONTAL_CROP_MARGIN * box_width))
+    if box_width - 2 * margin >= REID_MIN_BOX_WIDTH:
+        x1 += margin
+        x2 -= margin
+    crop = frame[y1:y2, x1:x2]
+    if crop.size == 0:
+        return None
+    return np.ascontiguousarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+
+
+def zone_polygon_pixels(zone: HandoverZone, frame_width: int, frame_height: int) -> np.ndarray:
+    return np.asarray(
+        [
+            [
+                float(np.clip(x * frame_width, 0, max(0, frame_width - 1))),
+                float(np.clip(y * frame_height, 0, max(0, frame_height - 1))),
+            ]
+            for x, y in zone.points
+        ],
+        dtype=np.float32,
+    )
+
+
+def bbox_zone_overlap_fraction(
+    box: Box,
+    zone: HandoverZone,
+    frame_width: int,
+    frame_height: int,
+) -> float:
+    x1, y1, x2, y2 = box
+    box_area = max(0.0, x2 - x1) * max(0.0, y2 - y1)
+    if box_area <= 1e-6:
+        return 0.0
+    rectangle = np.asarray([[x1, y1], [x2, y1], [x2, y2], [x1, y2]], dtype=np.float32)
+    polygon = zone_polygon_pixels(zone, frame_width, frame_height)
+    try:
+        intersection_area, _ = cv2.intersectConvexConvex(rectangle, polygon)
+    except cv2.error:
+        return 0.0
+    return float(max(0.0, intersection_area) / box_area)
+
+
+
+def euclidean_distance(first: Point, second: Point) -> float:
+    return math.hypot(first[0] - second[0], first[1] - second[1])
+
+
+def point_to_segment_distance(
+    point: Point,
+    start: Point,
+    end: Point,
+) -> tuple[float, float]:
+    """Return distance and clamped projection fraction along start->end."""
+    vx, vy = end[0] - start[0], end[1] - start[1]
+    length_squared = vx * vx + vy * vy
+    if length_squared <= 1e-8:
+        return euclidean_distance(point, start), 0.0
+    fraction = (
+        (point[0] - start[0]) * vx + (point[1] - start[1]) * vy
+    ) / length_squared
+    fraction = float(np.clip(fraction, 0.0, 1.0))
+    projection = (start[0] + fraction * vx, start[1] + fraction * vy)
+    return euclidean_distance(point, projection), fraction
+
+
+def infer_pose_points(
+    keypoints_xy: Optional[np.ndarray],
+    keypoints_conf: Optional[np.ndarray],
+    box: Box,
+    threshold: float = POSE_KEYPOINT_THRESHOLD,
+) -> Optional[PoseDerivedPoints]:
+    """Infer behavior anchors from a COCO-17 skeleton.
+
+    Returned coordinates are channel-local image pixels. Missing anchors are
+    omitted rather than fabricated from unrelated joints.
+    """
+    if keypoints_xy is None or keypoints_conf is None:
+        return None
+    xy = np.asarray(keypoints_xy, dtype=np.float32)
+    confidence = np.asarray(keypoints_conf, dtype=np.float32).reshape(-1)
+    if xy.ndim != 2 or xy.shape[0] < 17 or xy.shape[1] < 2:
+        return None
+
+    def valid(index: int) -> bool:
+        if index >= len(confidence) or float(confidence[index]) < threshold:
+            return False
+        x, y = float(xy[index, 0]), float(xy[index, 1])
+        return math.isfinite(x) and math.isfinite(y)
+
+    def raw(index: int) -> Point:
+        return float(xy[index, 0]), float(xy[index, 1])
+
+    def midpoint(first: int, second: int) -> Optional[Point]:
+        if not (valid(first) and valid(second)):
+            return None
+        a, b = raw(first), raw(second)
+        return 0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1])
+
+    x1, y1, x2, y2 = box
+    box_width = max(1.0, x2 - x1)
+    box_height = max(1.0, y2 - y1)
+    box_center_x = 0.5 * (x1 + x2)
+
+    shoulder_center = midpoint(5, 6)
+    hip_center = midpoint(11, 12)
+    if shoulder_center is None:
+        shoulder_center = (box_center_x, y1 + 0.28 * box_height)
+    if hip_center is None:
+        hip_center = (box_center_x, y1 + 0.58 * box_height)
+
+    torso_scale = euclidean_distance(shoulder_center, hip_center)
+    if torso_scale < 0.08 * box_height:
+        torso_scale = 0.30 * box_height
+    torso_scale = max(8.0, torso_scale)
+
+    points: dict[str, Point] = {
+        "shoulder_center": shoulder_center,
+        "hip_center": hip_center,
+        "torso_center": (
+            0.5 * (shoulder_center[0] + hip_center[0]),
+            0.5 * (shoulder_center[1] + hip_center[1]),
+        ),
+    }
+
+    raw_names = {
+        "nose": 0,
+        "left_ear": 3,
+        "right_ear": 4,
+        "left_shoulder": 5,
+        "right_shoulder": 6,
+        "left_elbow": 7,
+        "right_elbow": 8,
+        "left_wrist": 9,
+        "right_wrist": 10,
+        "left_hip": 11,
+        "right_hip": 12,
+        "left_knee": 13,
+        "right_knee": 14,
+        "left_ankle": 15,
+        "right_ankle": 16,
+    }
+    for name, index in raw_names.items():
+        if valid(index):
+            points[name] = raw(index)
+
+    for side, elbow_index, wrist_index in (
+        ("left", 7, 9),
+        ("right", 8, 10),
+    ):
+        if valid(wrist_index):
+            wrist = raw(wrist_index)
+            palm = wrist
+            if valid(elbow_index):
+                elbow = raw(elbow_index)
+                palm = (
+                    wrist[0] + PALM_EXTENSION_FOREARM * (wrist[0] - elbow[0]),
+                    wrist[1] + PALM_EXTENSION_FOREARM * (wrist[1] - elbow[1]),
+                )
+            points[f"{side}_palm"] = palm
+
+    for side, hip_index, knee_index in (
+        ("left", 11, 13),
+        ("right", 12, 14),
+    ):
+        if valid(hip_index):
+            hip = raw(hip_index)
+            pocket = hip
+            if valid(knee_index):
+                knee = raw(knee_index)
+                pocket = (
+                    hip[0] + POCKET_DOWN_LEG_FRACTION * (knee[0] - hip[0]),
+                    hip[1] + POCKET_DOWN_LEG_FRACTION * (knee[1] - hip[1]),
+                )
+            points[f"{side}_pocket"] = pocket
+
+    knee_center = midpoint(13, 14)
+    if knee_center is not None:
+        points["waistband"] = (
+            hip_center[0] + 0.10 * (knee_center[0] - hip_center[0]),
+            hip_center[1] + 0.10 * (knee_center[1] - hip_center[1]),
+        )
+    else:
+        points["waistband"] = (
+            hip_center[0],
+            hip_center[1] + 0.06 * box_height,
+        )
+
+    for side, shoulder_name, hip_name in (
+        ("left", "left_shoulder", "left_hip"),
+        ("right", "right_shoulder", "right_hip"),
+    ):
+        shoulder = points.get(shoulder_name)
+        hip = points.get(hip_name)
+        if shoulder is not None and hip is not None:
+            points[f"{side}_chest"] = (
+                0.70 * shoulder[0] + 0.30 * hip[0],
+                0.70 * shoulder[1] + 0.30 * hip[1],
+            )
+            points[f"{side}_armpit"] = (
+                0.64 * shoulder[0] + 0.36 * hip[0],
+                0.64 * shoulder[1] + 0.36 * hip[1],
+            )
+
+    nose = points.get("nose")
+    if nose is not None:
+        points["face"] = nose
+        points["collar"] = (
+            0.25 * nose[0] + 0.75 * shoulder_center[0],
+            0.25 * nose[1] + 0.75 * shoulder_center[1],
+        )
+    else:
+        points["collar"] = (
+            shoulder_center[0],
+            shoulder_center[1] + 0.08 * torso_scale,
+        )
+
+    for side, knee_name, ankle_name in (
+        ("left", "left_knee", "left_ankle"),
+        ("right", "right_knee", "right_ankle"),
+    ):
+        knee = points.get(knee_name)
+        ankle = points.get(ankle_name)
+        if knee is not None and ankle is not None:
+            points[f"{side}_boot"] = (
+                0.30 * knee[0] + 0.70 * ankle[0],
+                0.30 * knee[1] + 0.70 * ankle[1],
+            )
+        elif ankle is not None:
+            points[f"{side}_boot"] = ankle
+
+    yaw_proxy: Optional[float] = None
+    yaw_direction = 0
+    if valid(0) and valid(3) and valid(4):
+        left_ear, right_ear, nose_point = raw(3), raw(4), raw(0)
+        ear_center = (
+            0.5 * (left_ear[0] + right_ear[0]),
+            0.5 * (left_ear[1] + right_ear[1]),
+        )
+        ear_width = euclidean_distance(left_ear, right_ear)
+        if ear_width >= 3.0:
+            yaw_proxy = (nose_point[0] - ear_center[0]) / ear_width
+            if yaw_proxy <= -HEAD_YAW_DIRECTION_THRESHOLD:
+                yaw_direction = -1
+            elif yaw_proxy >= HEAD_YAW_DIRECTION_THRESHOLD:
+                yaw_direction = 1
+
+    return PoseDerivedPoints(
+        points=points,
+        torso_scale=torso_scale,
+        yaw_proxy=yaw_proxy,
+        yaw_direction=yaw_direction,
+    )
+
+
+def point_in_source_zone(
+    point: Point,
+    zone: SourceZone,
+    frame_width: int,
+    frame_height: int,
+) -> bool:
+    polygon = zone_polygon_pixels(zone, frame_width, frame_height)
+    return cv2.pointPolygonTest(
+        polygon.astype(np.float32),
+        (float(point[0]), float(point[1])),
+        False,
+    ) >= 0
+
+
+def source_zone_for_hand(
+    pose: PoseDerivedPoints,
+    side: str,
+    zones: tuple[SourceZone, ...],
+    frame_width: int,
+    frame_height: int,
+) -> Optional[str]:
+    candidate_points = [
+        pose.get(f"{side}_palm"),
+        pose.get(f"{side}_wrist"),
+    ]
+    for zone in zones:
+        for point in candidate_points:
+            if point is not None and point_in_source_zone(
+                point, zone, frame_width, frame_height
+            ):
+                return zone.name
+    return None
+
+
+def update_head_scan(track: LocalPersonTrack, pose: PoseDerivedPoints, now: float) -> None:
+    direction = pose.yaw_direction
+    if direction == 0:
+        return
+    previous = track.last_yaw_direction
+    if (
+        previous != 0
+        and direction != previous
+        and now - track.last_yaw_change_at
+        >= HEAD_YAW_CHANGE_MIN_INTERVAL_SECONDS
+    ):
+        track.last_yaw_change_at = now
+        track.last_head_scan_at = now
+        track.yaw_change_times.append(now)
+    track.last_yaw_direction = direction
+
+
+def nearest_concealment_target(
+    pose: PoseDerivedPoints,
+    side: str,
+) -> tuple[Optional[str], float, bool]:
+    """Return target, normalized distance, and whether it is cross-body/transfer-like."""
+    palm = pose.get(f"{side}_palm") or pose.get(f"{side}_wrist")
+    if palm is None:
+        return None, float("inf"), False
+    torso = max(1.0, pose.torso_scale)
+    candidates: list[tuple[float, str, bool]] = []
+
+    for target_name, threshold in CONCEALMENT_POINT_THRESHOLDS.items():
+        target = pose.get(target_name)
+        if target is None:
+            continue
+        normalized = euclidean_distance(palm, target) / torso
+        if normalized <= threshold:
+            cross_body = (
+                (side == "left" and target_name.startswith("right_"))
+                or (side == "right" and target_name.startswith("left_"))
+            )
+            candidates.append((normalized / threshold, target_name, cross_body))
+
+    opposite = "right" if side == "left" else "left"
+    opposite_elbow = pose.get(f"{opposite}_elbow")
+    opposite_wrist = pose.get(f"{opposite}_wrist")
+    if opposite_elbow is not None and opposite_wrist is not None:
+        distance, fraction = point_to_segment_distance(
+            palm, opposite_elbow, opposite_wrist
+        )
+        normalized = distance / torso
+        if normalized <= SLEEVE_SEGMENT_THRESHOLD and 0.12 <= fraction <= 0.92:
+            candidates.append(
+                (
+                    normalized / SLEEVE_SEGMENT_THRESHOLD,
+                    f"{opposite}_sleeve",
+                    True,
+                )
+            )
+
+    if not candidates:
+        return None, float("inf"), False
+    relative_distance, target_name, cross_body = min(candidates)
+    return target_name, relative_distance, cross_body
+
+
+def track_is_behavior_flagged(
+    track: LocalPersonTrack,
+    registry: "PersonRegistry",
+) -> bool:
+    if track.behavior_flagged:
+        return True
+    if track.global_id is None:
+        return False
+    person_id = registry.resolve(track.global_id)
+    entity = registry.entities.get(person_id)
+    return bool(entity is not None and entity.behavior_flagged)
+
+
+def update_track_behavior(
+    track: LocalPersonTrack,
+    channel: int,
+    source_zone_config: SourceZoneConfig,
+    frame_width: int,
+    frame_height: int,
+    now: float,
+    registry: "PersonRegistry",
+    event_logger: EventLogger,
+) -> None:
+    """Advance the source->concealment state machine for one local track."""
+    track.channel = channel
+    pose = track.derived_pose
+    if pose is None:
+        return
+
+    update_head_scan(track, pose, now)
+    if track_is_behavior_flagged(track, registry):
+        track.behavior_flagged = True
+        return
+
+    zones = source_zone_config.zones_for_channel(channel)
+    recent_head_scan = now - track.last_head_scan_at <= HEAD_SCAN_CONTEXT_SECONDS
+
+    for side, hand_state in (
+        ("left", track.left_behavior),
+        ("right", track.right_behavior),
+    ):
+        source_zone = source_zone_for_hand(
+            pose, side, zones, frame_width, frame_height
+        )
+        if source_zone is not None:
+            hand_state.source_contact_frames += 1
+            if hand_state.source_contact_frames >= SOURCE_CONTACT_MIN_FRAMES:
+                newly_armed = now > hand_state.source_armed_until
+                hand_state.source_zone_name = source_zone
+                hand_state.source_triggered_at = now
+                hand_state.source_armed_until = (
+                    now + SOURCE_TO_CONCEALMENT_TIMEOUT_SECONDS
+                )
+                hand_state.reset_concealment()
+                if newly_armed and UI_DEBUG_MODE:
+                    print(
+                        f"[BEHAVIOR ARM] ch{channel}/L{track.local_id} "
+                        f"hand={side} source={source_zone}"
+                    )
+            continue
+
+        hand_state.source_contact_frames = 0
+        if now > hand_state.source_armed_until:
+            hand_state.reset_concealment()
+            continue
+
+        target, relative_distance, cross_body = nearest_concealment_target(
+            pose, side
+        )
+        if target is None:
+            hand_state.reset_concealment()
+            continue
+
+        if target != hand_state.concealment_target:
+            hand_state.concealment_target = target
+            hand_state.concealment_entered_at = now
+            hand_state.concealment_hit_frames = 1
+        else:
+            hand_state.concealment_hit_frames += 1
+
+        dwell = max(0.0, now - hand_state.concealment_entered_at)
+        if (
+            dwell < CONCEALMENT_SHORT_DWELL_SECONDS
+            or hand_state.concealment_hit_frames < CONCEALMENT_MIN_HIT_FRAMES
+        ):
+            continue
+
+        # Source contact is the prerequisite. A long, stable concealment dwell
+        # confirms by itself. A shorter borderline dwell needs either a recent
+        # yaw reversal or stronger cross-body/sleeve geometry.
+        score = 2  # source contact
+        score += 2 if dwell >= CONCEALMENT_LONG_DWELL_SECONDS else 1
+        if recent_head_scan:
+            score += 1
+        if cross_body:
+            score += 1
+        hand_state.last_score = score
+        if score < CONCEALMENT_EVENT_MIN_SCORE:
+            continue
+
+        reason = (
+            f"source_to_{target};hand={side};source={hand_state.source_zone_name};"
+            f"dwell={dwell:.2f}s;head_scan={int(recent_head_scan)};"
+            f"cross_body={int(cross_body)};distance_ratio={relative_distance:.2f}"
+        )
+        track.behavior_flagged = True
+        track.behavior_flagged_at = now
+        track.behavior_reason = reason
+        track.behavior_score = score
+        track.behavior_source_zone = hand_state.source_zone_name
+        track.behavior_hand = side
+
+        person_id = (
+            None
+            if track.global_id is None
+            else registry.resolve(track.global_id)
+        )
+        if person_id is not None:
+            registry.mark_behavior_flag(
+                person_id=person_id,
+                channel=channel,
+                now=now,
+                reason=reason,
+                score=score,
+                source_zone=hand_state.source_zone_name,
+            )
+        event_logger.log(
+            "CONCEALMENT_REVIEW_FLAG",
+            person_id,
+            channel,
+            track.local_id,
+            confidence=track.confidence,
+            details=f"score={score} {reason}",
+        )
+        return
+
+
+
+def parse_symbol_class(class_name: str) -> Optional[tuple[str, int]]:
+    """Map a six-class detector label to (shape group, binary bit).
+
+    The preferred names are plain_square/dotted_square,
+    plain_triangle/dotted_triangle, and plain_circle/dotted_circle. Bare shape
+    names are treated as plain. Several common aliases are accepted so an
+    exported model does not need an exact spelling convention.
+    """
+    normalized = "".join(
+        character if character.isalnum() else "_"
+        for character in class_name.strip().lower()
+    )
+    tokens = {token for token in normalized.split("_") if token}
+
+    group: Optional[str] = None
+    aliases = {
+        "square": {"square", "sq", "box"},
+        "triangle": {"triangle", "tri"},
+        "circle": {"circle", "circ", "round"},
+    }
+    for candidate, candidate_aliases in aliases.items():
+        if tokens.intersection(candidate_aliases) or candidate in normalized:
+            group = candidate
+            break
+    if group is None:
+        return None
+
+    explicitly_plain = (
+        bool(tokens.intersection({"plain", "regular", "normal", "solid", "clean", "undotted"}))
+        or "no_dot" in normalized
+        or "nodot" in normalized
+        or "without_dot" in normalized
+    )
+    explicitly_dotted = (
+        bool(tokens.intersection({"dotted", "dot", "dots", "spotted"}))
+        or "dotted" in normalized
+    )
+    bit = 0 if explicitly_plain else int(explicitly_dotted)
+    return group, bit
+
+
+def _deduplicate_symbol_group(
+    candidates: list[tuple[SymbolDetection, int]],
+) -> list[tuple[SymbolDetection, int]]:
+    retained: list[tuple[SymbolDetection, int]] = []
+    for detection, bit in sorted(
+        candidates,
+        key=lambda item: item[0].confidence,
+        reverse=True,
+    ):
+        if any(
+            box_iou(detection.box, existing.box) >= SYMBOL_DUPLICATE_IOU
+            for existing, _existing_bit in retained
+        ):
+            continue
+        retained.append((detection, bit))
+        if len(retained) >= SYMBOL_MAX_VOTES_PER_GROUP_PER_FRAME:
+            break
+    return retained
+
+
+def _best_symbol_helmet(track: LocalPersonTrack) -> Optional[HelmetDetection]:
+    candidates = [
+        helmet
+        for helmet in track.helmet_detections
+        if helmet_can_contain_symbols(helmet) and helmet.symbol_detections
+    ]
+    if not candidates:
+        return None
+
+    def evidence_key(helmet: HelmetDetection) -> tuple[int, int, float, float]:
+        recognized = [
+            symbol
+            for symbol in helmet.symbol_detections
+            if parse_symbol_class(symbol.class_name) is not None
+        ]
+        covered_groups = {
+            parsed[0]
+            for symbol in recognized
+            if (parsed := parse_symbol_class(symbol.class_name)) is not None
+        }
+        confidence_sum = sum(
+            symbol.confidence
+            for symbol in sorted(
+                recognized,
+                key=lambda item: item.confidence,
+                reverse=True,
+            )[: 3 * len(SYMBOL_GROUPS)]
+        )
+        return (
+            len(covered_groups),
+            min(len(recognized), 3 * len(SYMBOL_GROUPS)),
+            confidence_sum,
+            helmet.confidence,
+        )
+
+    return max(candidates, key=evidence_key)
+
+
+def symbol_group_decision(
+    group: str,
+    evidence: SymbolGroupEvidence,
+) -> Optional[SymbolGroupDecision]:
+    if evidence.recent_count < SYMBOL_MIN_DETECTIONS_PER_GROUP:
+        return None
+    if evidence.observed_frames < SYMBOL_MIN_DISTINCT_FRAMES_PER_GROUP:
+        return None
+
+    plain_weight = evidence.recent_weight(0)
+    dotted_weight = evidence.recent_weight(1)
+    total_weight = plain_weight + dotted_weight
+    if total_weight <= 1e-9:
+        return None
+
+    bit = int(dotted_weight > plain_weight)
+    winner_weight = max(plain_weight, dotted_weight)
+    loser_weight = min(plain_weight, dotted_weight)
+    winner_share = winner_weight / total_weight
+    normalized_margin = (winner_weight - loser_weight) / total_weight
+    if winner_share < SYMBOL_MIN_WINNER_SHARE:
+        return None
+    if normalized_margin < SYMBOL_MIN_NORMALIZED_MARGIN:
+        return None
+
+    count_support = min(
+        1.0,
+        evidence.recent_count / max(1.0, 2.0 * SYMBOL_MIN_DETECTIONS_PER_GROUP),
+    )
+    frame_support = min(
+        1.0,
+        evidence.observed_frames
+        / max(1.0, 2.0 * SYMBOL_MIN_DISTINCT_FRAMES_PER_GROUP),
+    )
+    confidence = float(np.clip(
+        0.55 * winner_share
+        + 0.25 * normalized_margin
+        + 0.10 * count_support
+        + 0.10 * frame_support,
+        0.0,
+        1.0,
+    ))
+    return SymbolGroupDecision(
+        group=group,
+        bit=bit,
+        winner_share=winner_share,
+        normalized_margin=normalized_margin,
+        confidence=confidence,
+        recent_count=evidence.recent_count,
+        observed_frames=evidence.observed_frames,
+    )
+
+
+def infer_helmet_binary_code(
+    track: LocalPersonTrack,
+) -> Optional[tuple[int, str, float, dict[str, SymbolGroupDecision]]]:
+    decisions: dict[str, SymbolGroupDecision] = {}
+    for group in SYMBOL_GROUPS:
+        decision = symbol_group_decision(group, track.symbol_evidence[group])
+        if decision is None:
+            return None
+        decisions[group] = decision
+
+    code = sum(
+        SYMBOL_BIT_WEIGHTS[group] * decisions[group].bit
+        for group in SYMBOL_GROUPS
+    )
+    bits = "".join(str(decisions[group].bit) for group in SYMBOL_GROUPS)
+    confidence = min(decision.confidence for decision in decisions.values())
+    return int(code), bits, float(confidence), decisions
+
+
+def update_track_symbol_evidence(
+    track: LocalPersonTrack,
+    now: float,
+) -> bool:
+    """Accumulate one frame of symbol evidence and update the stable local code.
+
+    Returns True only when the published local code is first assigned or changed.
+    Frames without a useful hat/symbol observation do not reset an existing
+    candidate streak, which makes the process tolerant to turns and occlusion.
+    """
+    if not HELMET_REID or not SYMBOL_MODEL_ACTIVE:
+        return False
+    helmet = _best_symbol_helmet(track)
+    if helmet is None:
+        return False
+
+    grouped: dict[str, list[tuple[SymbolDetection, int]]] = {
+        group: [] for group in SYMBOL_GROUPS
+    }
+    parsed_candidates: list[tuple[SymbolDetection, str, int]] = []
+    for symbol in helmet.symbol_detections:
+        parsed = parse_symbol_class(symbol.class_name)
+        if parsed is None:
+            continue
+        group, bit = parsed
+        parsed_candidates.append((symbol, group, bit))
+
+    # Cross-class NMS: one physical glyph may occasionally be emitted as two
+    # classes. Only its strongest interpretation is admitted to the bank.
+    globally_retained: list[tuple[SymbolDetection, str, int]] = []
+    for symbol, group, bit in sorted(
+        parsed_candidates,
+        key=lambda item: item[0].confidence,
+        reverse=True,
+    ):
+        if any(
+            box_iou(symbol.box, existing.box) >= SYMBOL_DUPLICATE_IOU
+            for existing, _existing_group, _existing_bit in globally_retained
+        ):
+            continue
+        globally_retained.append((symbol, group, bit))
+    for symbol, group, bit in globally_retained:
+        grouped[group].append((symbol, bit))
+
+    admitted_any = False
+    for group, candidates in grouped.items():
+        retained = _deduplicate_symbol_group(candidates)
+        votes: list[SymbolVote] = []
+        for symbol, bit in retained:
+            raw_confidence = float(np.clip(symbol.confidence, 0.0, 1.0))
+            helmet_confidence = float(np.clip(helmet.confidence, 0.0, 1.0))
+            # Squaring the symbol confidence sharply reduces the effect of weak
+            # false positives while preserving repeated high-confidence votes.
+            weight = raw_confidence * raw_confidence * max(0.25, helmet_confidence)
+            votes.append(
+                SymbolVote(
+                    bit=bit,
+                    confidence=raw_confidence,
+                    weight=weight,
+                    observed_at=now,
+                    class_name=symbol.class_name,
+                )
+            )
+        if votes:
+            track.symbol_evidence[group].add_frame_votes(votes)
+            admitted_any = True
+
+    if not admitted_any:
+        return False
+    track.helmet_code_last_observed_at = now
+
+    inferred = infer_helmet_binary_code(track)
+    if inferred is None:
+        return False
+    code, bits, confidence, _decisions = inferred
+
+    if track.helmet_code == code:
+        track.helmet_code_bits = bits
+        track.helmet_code_confidence = float(
+            np.clip(0.80 * track.helmet_code_confidence + 0.20 * confidence, 0.0, 1.0)
+        )
+        track.helmet_code_candidate = None
+        track.helmet_code_candidate_bits = ""
+        track.helmet_code_candidate_confidence = 0.0
+        track.helmet_code_candidate_streak = 0
+        return False
+
+    if track.helmet_code_candidate == code:
+        track.helmet_code_candidate_streak += 1
+        track.helmet_code_candidate_confidence = max(
+            track.helmet_code_candidate_confidence,
+            confidence,
+        )
+    else:
+        track.helmet_code_candidate = code
+        track.helmet_code_candidate_bits = bits
+        track.helmet_code_candidate_confidence = confidence
+        track.helmet_code_candidate_streak = 1
+
+    required_updates = (
+        SYMBOL_CODE_CONFIRMATION_UPDATES
+        if track.helmet_code is None
+        else SYMBOL_CODE_REPLACEMENT_UPDATES
+    )
+    confidence_is_sufficient = (
+        track.helmet_code is None
+        or track.helmet_code_candidate_confidence
+        >= track.helmet_code_confidence
+        + SYMBOL_CODE_REPLACEMENT_CONFIDENCE_MARGIN
+    )
+    if (
+        track.helmet_code_candidate_streak < required_updates
+        or not confidence_is_sufficient
+    ):
+        return False
+
+    track.helmet_code = code
+    track.helmet_code_bits = bits
+    track.helmet_code_confidence = track.helmet_code_candidate_confidence
+    track.helmet_code_assigned_at = now
+    track.helmet_code_revision += 1
+    track.helmet_code_conflict = False
+    track.helmet_code_candidate = None
+    track.helmet_code_candidate_bits = ""
+    track.helmet_code_candidate_confidence = 0.0
+    track.helmet_code_candidate_streak = 0
+    return True
+
+
+def symbol_evidence_debug_text(track: LocalPersonTrack) -> str:
+    parts: list[str] = []
+    for group in SYMBOL_GROUPS:
+        evidence = track.symbol_evidence[group]
+        plain_weight = evidence.recent_weight(0)
+        dotted_weight = evidence.recent_weight(1)
+        winner = "D" if dotted_weight > plain_weight else "P"
+        parts.append(
+            f"{group[0].upper()}:{winner} "
+            f"{plain_weight:.2f}/{dotted_weight:.2f} "
+            f"n={evidence.recent_count} f={evidence.observed_frames}"
+        )
+    return " | ".join(parts)
+
+# =============================================================================
+# Local tracker with Hungarian assignment and constant-velocity prediction
+# =============================================================================
+
+
+class LocalPersonTracker:
+    def __init__(self, channel: int) -> None:
+        self.channel = channel
+        self.next_local_id = 1
+        self.tracks: dict[int, LocalPersonTrack] = {}
+        self.retired_tracks: deque[RetiredLocalTrack] = deque(
+            maxlen=RETIRED_TRACK_CACHE_SIZE
+        )
+        self.total_secondary_recoveries = 0
+        self.total_retired_recoveries = 0
+        self.total_low_confidence_recoveries = 0
+
+    def _predicted_box(self, track: LocalPersonTrack, now: float) -> Box:
+        dt = min(max(0.0, now - track.last_seen_at), 2.5)
+        return translate_box(track.box, track.velocity[0] * dt, track.velocity[1] * dt)
+
+    def _extrapolate_keypoints(
+        self,
+        detection: Detection,
+        now: float,
+    ) -> Optional[PoseDerivedPoints]:
+        del now
+        return infer_pose_points(
+            detection.keypoints_xy,
+            detection.keypoints_conf,
+            detection.box,
+        )
+
+
+    def _update_track_from_detection(
+        self,
+        track: LocalPersonTrack,
+        detection: Detection,
+        now: float,
+    ) -> None:
+        old_center = box_center(track.box)
+        new_center = box_center(detection.box)
+        dt = max(1e-3, now - track.last_seen_at)
+        measured_velocity = (
+            (new_center[0] - old_center[0]) / dt,
+            (new_center[1] - old_center[1]) / dt,
+        )
+        alpha = LOCAL_VELOCITY_ALPHA
+        track.velocity = (
+            alpha * measured_velocity[0] + (1.0 - alpha) * track.velocity[0],
+            alpha * measured_velocity[1] + (1.0 - alpha) * track.velocity[1],
+        )
+
+
+        track.derived_pose = self._extrapolate_keypoints(detection, now)
+        track.channel = self.channel
+        track.helmet_detections = list(detection.helmet_detections)
+        track.helmet_updated_at = now
+        update_track_symbol_evidence(track, now)
+
+        track.box = detection.box
+        track.confidence = detection.confidence
+
+        
+            
+        if detection.keypoints_xy is not None:
+            track.keypoints_xy = detection.keypoints_xy.copy()
+            track.keypoints_conf = (
+                detection.keypoints_conf.copy()
+                if detection.keypoints_conf is not None
+                else None
+            )
+        track.last_seen_at = now
+        track.hits += 1
+        track.misses = 0
+        track.add_sample(
+            detection.embedding,
+            detection.quality,
+            now,
+            self.channel,
+        )
+        detection.assigned_local_id = track.local_id
+
+    def _match_score(
+        self,
+        track: LocalPersonTrack,
+        detection: Detection,
+        frame_width: int,
+        frame_height: int,
+        now: float,
+    ) -> Optional[float]:
+        predicted_box = self._predicted_box(track, now)
+        iou = box_iou(predicted_box, detection.box)
+        center_distance = normalized_center_distance(
+            predicted_box, detection.box, frame_width, frame_height
+        )
+        if iou < LOCAL_MIN_IOU and center_distance > LOCAL_MAX_CENTER_DISTANCE:
+            return None
+        center_score = max(0.0, 1.0 - center_distance / LOCAL_MAX_CENTER_DISTANCE)
+        geometric_score = 0.68 * iou + 0.32 * center_score
+
+        track_embedding = track.query_embedding()
+        if track_embedding is None or detection.embedding is None:
+            return geometric_score
+        appearance = max(0.0, cosine_similarity(track_embedding, detection.embedding))
+        return (1.0 - LOCAL_REID_WEIGHT) * geometric_score + LOCAL_REID_WEIGHT * appearance
+
+    def _secondary_recovery_score(
+        self,
+        track: LocalPersonTrack,
+        detection: Detection,
+        frame_width: int,
+        frame_height: int,
+        now: float,
+    ) -> Optional[float]:
+        predicted = self._predicted_box(track, now)
+        expanded_iou = box_iou(
+            expanded_box(predicted, SECONDARY_RECOVERY_BOX_SCALE),
+            detection.box,
+        )
+        center_distance = normalized_center_distance(
+            predicted, detection.box, frame_width, frame_height
+        )
+        center_score = max(
+            0.0,
+            1.0 - center_distance / SECONDARY_RECOVERY_MAX_CENTER_DISTANCE,
+        )
+        track_embedding = track.query_embedding()
+        reid = -1.0
+        if track_embedding is not None and detection.embedding is not None:
+            reid = cosine_similarity(track_embedding, detection.embedding)
+
+        plausible = (
+            expanded_iou >= SECONDARY_RECOVERY_MIN_IOU
+            or center_distance <= SECONDARY_RECOVERY_MAX_CENTER_DISTANCE
+            or reid >= 0.72
+        )
+        if not plausible:
+            return None
+        if reid >= 0.0 and reid < SECONDARY_RECOVERY_MIN_REID and expanded_iou < 0.28:
+            return None
+
+        return (
+            0.55 * expanded_iou
+            + 0.25 * center_score
+            + 0.20 * max(0.0, reid)
+        )
+
+    def _retired_recovery_score(
+        self,
+        retired: RetiredLocalTrack,
+        detection: Detection,
+        frame_width: int,
+        frame_height: int,
+        now: float,
+    ) -> Optional[float]:
+        age = now - retired.retired_at
+        if age < 0.0 or age > LOCAL_REACQUIRE_WINDOW_SECONDS:
+            return None
+
+        track = retired.track
+        predicted = self._predicted_box(track, now)
+        distance = normalized_center_distance(
+            predicted, detection.box, frame_width, frame_height
+        )
+        allowed_distance = min(0.45, 0.16 + 0.010 * age)
+        spatial_score = max(0.0, 1.0 - distance / max(allowed_distance, 1e-6))
+        overlap = box_iou(
+            expanded_box(predicted, 1.45 + min(age / 60.0, 0.35)),
+            detection.box,
+        )
+        time_score = math.exp(-age / LOCAL_REACQUIRE_TIME_SCALE_SECONDS)
+
+        query = track.query_embedding()
+        reid = -1.0
+        if query is not None and detection.embedding is not None:
+            reid = cosine_similarity(query, detection.embedding)
+
+        if reid >= 0.0:
+            score = 0.65 * reid + 0.25 * max(spatial_score, overlap) + 0.10 * time_score
+            if reid < LOCAL_REACQUIRE_REID_THRESHOLD and not (
+                age <= 3.0 and overlap >= 0.22 and reid >= 0.52
+            ):
+                return None
+            return score
+
+        # No embedding: only permit a very recent, strong spatial resurrection.
+        if age <= 2.0 and overlap >= 0.35:
+            return 0.80 * overlap + 0.20 * time_score
+        return None
+
+    @staticmethod
+    def _solve_assignment(
+        scores: np.ndarray,
+        valid: np.ndarray,
+    ) -> list[tuple[int, int]]:
+        if scores.size == 0:
+            return []
+        if linear_sum_assignment is not None:
+            cost = np.where(valid, 1.0 - scores, 1e6)
+            rows, cols = linear_sum_assignment(cost)
+            return [
+                (int(row), int(col))
+                for row, col in zip(rows, cols)
+                if valid[row, col]
+            ]
+
+        candidates: list[tuple[float, int, int]] = []
+        for row in range(scores.shape[0]):
+            for col in range(scores.shape[1]):
+                if valid[row, col]:
+                    candidates.append((float(scores[row, col]), row, col))
+        matched_rows: set[int] = set()
+        matched_cols: set[int] = set()
+        result: list[tuple[int, int]] = []
+        for _score, row, col in sorted(candidates, reverse=True):
+            if row in matched_rows or col in matched_cols:
+                continue
+            matched_rows.add(row)
+            matched_cols.add(col)
+            result.append((row, col))
+        return result
+
+    def _prune_retired(self, now: float) -> None:
+        while self.retired_tracks and (
+            now - self.retired_tracks[0].retired_at > LOCAL_REACQUIRE_WINDOW_SECONDS
+        ):
+            self.retired_tracks.popleft()
+
+    def update(
+        self,
+        detections: list[Detection],
+        frame_width: int,
+        frame_height: int,
+        now: float,
+    ) -> tuple[
+        list[LocalPersonTrack],
+        list[LocalPersonTrack],
+        list[LocalRecoveryEvent],
+    ]:
+        self._prune_retired(now)
+        detections = suppress_duplicate_people(detections)
+        recovery_events: list[LocalRecoveryEvent] = []
+
+        track_ids = list(self.tracks)
+        scores = np.zeros((len(track_ids), len(detections)), dtype=np.float32)
+        valid = np.zeros_like(scores, dtype=bool)
+
+        for row, track_id in enumerate(track_ids):
+            track = self.tracks[track_id]
+            for col, detection in enumerate(detections):
+                score = self._match_score(
+                    track, detection, frame_width, frame_height, now
+                )
+                if score is not None and score >= LOCAL_MATCH_MIN_SCORE:
+                    scores[row, col] = score
+                    valid[row, col] = True
+
+        matched_track_ids: set[int] = set()
+        matched_detection_indices: set[int] = set()
+        for row, col in self._solve_assignment(scores, valid):
+            track_id = track_ids[row]
+            track = self.tracks.get(track_id)
+            if track is None:
+                continue
+            detection = detections[col]
+            self._update_track_from_detection(track, detection, now)
+            matched_track_ids.add(track_id)
+            matched_detection_indices.add(col)
+
+        # Second association stage: unmatched detections must try missed tracks
+        # with expanded geometry before any new local identity can be created.
+        remaining_track_ids = [
+            track_id for track_id in track_ids if track_id not in matched_track_ids
+        ]
+        remaining_detection_indices = [
+            index for index in range(len(detections))
+            if index not in matched_detection_indices
+        ]
+        secondary_scores = np.zeros(
+            (len(remaining_track_ids), len(remaining_detection_indices)),
+            dtype=np.float32,
+        )
+        secondary_valid = np.zeros_like(secondary_scores, dtype=bool)
+        for row, track_id in enumerate(remaining_track_ids):
+            track = self.tracks[track_id]
+            for col, detection_index in enumerate(remaining_detection_indices):
+                detection = detections[detection_index]
+                score = self._secondary_recovery_score(
+                    track, detection, frame_width, frame_height, now
+                )
+                if score is not None and score >= SECONDARY_RECOVERY_MIN_SCORE:
+                    secondary_scores[row, col] = score
+                    secondary_valid[row, col] = True
+
+        for row, col in self._solve_assignment(secondary_scores, secondary_valid):
+            track_id = remaining_track_ids[row]
+            detection_index = remaining_detection_indices[col]
+            if track_id in matched_track_ids or detection_index in matched_detection_indices:
+                continue
+            track = self.tracks.get(track_id)
+            if track is None:
+                continue
+            detection = detections[detection_index]
+            score = float(secondary_scores[row, col])
+            self._update_track_from_detection(track, detection, now)
+            matched_track_ids.add(track_id)
+            matched_detection_indices.add(detection_index)
+            self.total_secondary_recoveries += 1
+            if not detection.can_start_new_track:
+                self.total_low_confidence_recoveries += 1
+            recovery_events.append(LocalRecoveryEvent("secondary", track, score))
+
+        # Try recently retired same-camera tracks before making a new local ID.
+        retired_candidates = list(self.retired_tracks)
+        unmatched_detection_indices = [
+            index for index in range(len(detections))
+            if index not in matched_detection_indices
+        ]
+        resurrection_scores = np.zeros(
+            (len(retired_candidates), len(unmatched_detection_indices)),
+            dtype=np.float32,
+        )
+        resurrection_valid = np.zeros_like(resurrection_scores, dtype=bool)
+        for row, retired in enumerate(retired_candidates):
+            for col, detection_index in enumerate(unmatched_detection_indices):
+                score = self._retired_recovery_score(
+                    retired,
+                    detections[detection_index],
+                    frame_width,
+                    frame_height,
+                    now,
+                )
+                if score is not None and score >= LOCAL_REACQUIRE_MIN_SCORE:
+                    resurrection_scores[row, col] = score
+                    resurrection_valid[row, col] = True
+
+        resurrected_local_ids: set[int] = set()
+        for row, col in self._solve_assignment(resurrection_scores, resurrection_valid):
+            retired = retired_candidates[row]
+            detection_index = unmatched_detection_indices[col]
+            if detection_index in matched_detection_indices:
+                continue
+            track = retired.track
+            if track.local_id in self.tracks or track.local_id in resurrected_local_ids:
+                continue
+            detection = detections[detection_index]
+            score = float(resurrection_scores[row, col])
+            self._update_track_from_detection(track, detection, now)
+            track.assignment_state = "same_camera_reacquired"
+            self.tracks[track.local_id] = track
+            resurrected_local_ids.add(track.local_id)
+            matched_track_ids.add(track.local_id)
+            matched_detection_indices.add(detection_index)
+            self.total_retired_recoveries += 1
+            if not detection.can_start_new_track:
+                self.total_low_confidence_recoveries += 1
+            recovery_events.append(LocalRecoveryEvent("retired", track, score))
+
+        if resurrected_local_ids:
+            self.retired_tracks = deque(
+                (
+                    retired for retired in self.retired_tracks
+                    if retired.track.local_id not in resurrected_local_ids
+                ),
+                maxlen=RETIRED_TRACK_CACHE_SIZE,
+            )
+
+        ended_tracks: list[LocalPersonTrack] = []
+        for track_id, track in list(self.tracks.items()):
+            if track_id in matched_track_ids:
+                continue
+            track.misses += 1
+            if (
+                track.misses > LOCAL_MAX_MISSES
+                or now - track.last_seen_at > LOCAL_TRACK_TIMEOUT_SECONDS
+            ):
+                ended_tracks.append(track)
+                self.retired_tracks.append(
+                    RetiredLocalTrack(track=track, retired_at=now)
+                )
+                del self.tracks[track_id]
+
+        # Low-confidence detections are recovery-only and may never start a new
+        # local track or, indirectly, a new PersonEntity.
+        for detection_index, detection in enumerate(detections):
+            if detection_index in matched_detection_indices:
+                continue
+            if not detection.can_start_new_track:
+                continue
+            local_id = self.next_local_id
+            self.next_local_id += 1
+            track = LocalPersonTrack(
+                local_id=local_id,
+                box=detection.box,
+                confidence=detection.confidence,
+                first_seen_at=now,
+                last_seen_at=now,
+                keypoints_xy=(
+                    detection.keypoints_xy.copy()
+                    if detection.keypoints_xy is not None
+                    else None
+                ),
+                keypoints_conf=(
+                    detection.keypoints_conf.copy()
+                    if detection.keypoints_conf is not None
+                    else None
+                ),
+                channel=self.channel,
+                helmet_detections=list(detection.helmet_detections),
+                helmet_updated_at=now,
+            )
+            track.derived_pose = self._extrapolate_keypoints(detection, now)
+            update_track_symbol_evidence(track, now)
+            track.add_sample(
+                detection.embedding,
+                detection.quality,
+                now,
+                self.channel,
+            )
+            detection.assigned_local_id = local_id
+            self.tracks[local_id] = track
+
+        newly_confirmed: list[LocalPersonTrack] = []
+        for track in self.tracks.values():
+            if (
+                not track.confirmed
+                and track.hits >= LOCAL_CONFIRM_HITS
+                and (HELMET_REID or track.sample_count >= 2)
+            ):
+                track.confirmed = True
+                newly_confirmed.append(track)
+
+        return newly_confirmed, ended_tracks, recovery_events
+
+    def find_track(self, local_id: int) -> Optional[LocalPersonTrack]:
+        track = self.tracks.get(local_id)
+        if track is not None:
+            return track
+        for retired in reversed(self.retired_tracks):
+            if retired.track.local_id == local_id:
+                return retired.track
+        return None
+
+    def visible_tracks(self) -> list[LocalPersonTrack]:
+        return [track for track in self.tracks.values() if track.misses == 0]
+
+    def confirmed_tracks(self) -> list[LocalPersonTrack]:
+        return [track for track in self.tracks.values() if track.confirmed]
+
+# =============================================================================
+# Persistent person registry with staged prototype memory
+# =============================================================================
+
+
+class PersonRegistry:
+    def __init__(
+        self,
+        assign_threshold: float,
+        assign_margin: float,
+        new_person_max_similarity: float,
+        merge_threshold: float,
+        merge_margin: float,
+    ) -> None:
+        self.lock = threading.RLock()
+        self.assign_threshold = assign_threshold
+        self.assign_margin = assign_margin
+        self.new_person_max_similarity = new_person_max_similarity
+        self.merge_threshold = merge_threshold
+        self.merge_margin = merge_margin
+
+        self.next_person_id = 1
+        self.parent: dict[int, int] = {}
+        self.entities: dict[int, PersonEntity] = {}
+        self.helmet_code_to_person: dict[int, int] = {}
+        self.cannot_link_pairs: set[frozenset[int]] = set()
+        self.track_cannot_links: dict[frozenset[TrackKey], float] = {}
+        self.merge_history: list[MergeRecord] = []
+
+        self.total_created = 0
+        self.total_recognized = 0
+        self.total_merges = 0
+        self.total_deferred = 0
+        self.total_candidate_promotions = 0
+        self.total_rejected_bank_updates = 0
+        self.total_assignment_detaches = 0
+        self.total_conflict_passes = 0
+        self.total_identity_replacements = 0
+        self.total_helmet_code_entities = 0
+        self.total_helmet_code_conflicts = 0
+
+    def resolve(self, person_id: int) -> int:
+        with self.lock:
+            parent = self.parent.setdefault(person_id, person_id)
+            if parent != person_id:
+                self.parent[person_id] = self.resolve(parent)
+            return self.parent[person_id]
+
+    def helmet_code_for_person(self, person_id: int) -> Optional[int]:
+        with self.lock:
+            entity = self.entities.get(self.resolve(person_id))
+            return None if entity is None else entity.helmet_code
+
+    def _helmet_entity_for_code(
+        self,
+        code: int,
+        bits: str,
+        confidence: float,
+        now: float,
+    ) -> tuple[PersonEntity, bool]:
+        mapped_id = self.helmet_code_to_person.get(code)
+        if mapped_id is not None:
+            mapped_id = self.resolve(mapped_id)
+            entity = self.entities.get(mapped_id)
+            if entity is not None:
+                self.helmet_code_to_person[code] = mapped_id
+                entity.helmet_code_bits = bits
+                entity.helmet_code_confidence = max(
+                    entity.helmet_code_confidence,
+                    confidence,
+                )
+                return entity, False
+
+        person_id = self.next_person_id
+        self.next_person_id += 1
+        self.parent[person_id] = person_id
+        entity = PersonEntity(
+            person_id=person_id,
+            created_at=now,
+            last_seen_at=now,
+            state="confirmed",
+            provisional_until=0.0,
+            helmet_code=code,
+            helmet_code_bits=bits,
+            helmet_code_confidence=confidence,
+        )
+        self.entities[person_id] = entity
+        self.helmet_code_to_person[code] = person_id
+        self.total_created += 1
+        self.total_helmet_code_entities += 1
+        return entity, True
+
+    @staticmethod
+    def _helmet_candidates_compatible(
+        first: tuple[int, LocalPersonTrack, float],
+        second: tuple[int, LocalPersonTrack, float],
+    ) -> bool:
+        first_channel = first[0]
+        second_channel = second[0]
+        if first_channel == second_channel:
+            return False
+        return cameras_can_share_person(first_channel, second_channel)
+
+    def _helmet_candidate_strength(
+        self,
+        channel: int,
+        track: LocalPersonTrack,
+        code: int,
+    ) -> float:
+        group_support = min(
+            (
+                min(
+                    1.0,
+                    track.symbol_evidence[group].recent_count
+                    / max(1.0, 2.0 * SYMBOL_MIN_DETECTIONS_PER_GROUP),
+                )
+                for group in SYMBOL_GROUPS
+            ),
+            default=0.0,
+        )
+        age_support = min(1.0, track.hits / 20.0)
+        existing_bonus = 0.0
+        if track.global_id is not None:
+            current = self.entities.get(self.resolve(track.global_id))
+            if current is not None and current.helmet_code == code:
+                existing_bonus = HELMET_CODE_EXISTING_ASSIGNMENT_BONUS
+        return float(
+            0.72 * track.helmet_code_confidence
+            + 0.18 * group_support
+            + 0.10 * age_support
+            + existing_bonus
+        )
+
+    def _best_helmet_candidate_subset(
+        self,
+        candidates: list[tuple[int, LocalPersonTrack, float]],
+    ) -> set[TrackKey]:
+        best_keys: set[TrackKey] = set()
+        best_score = -1e9
+        best_tiebreak: tuple[TrackKey, ...] = tuple()
+        for size in range(1, len(candidates) + 1):
+            for subset in combinations(candidates, size):
+                if not all(
+                    self._helmet_candidates_compatible(first, second)
+                    for first, second in combinations(subset, 2)
+                ):
+                    continue
+                keys = tuple(sorted((channel, track.local_id) for channel, track, _ in subset))
+                score = sum(strength for _channel, _track, strength in subset)
+                score += 0.015 * len(subset)
+                if score > best_score + 1e-9 or (
+                    abs(score - best_score) <= 1e-9
+                    and (not best_tiebreak or keys < best_tiebreak)
+                ):
+                    best_score = score
+                    best_keys = set(keys)
+                    best_tiebreak = keys
+        return best_keys
+
+    def _unbind_helmet_track(
+        self,
+        channel: int,
+        track: LocalPersonTrack,
+        state: str,
+    ) -> Optional[int]:
+        previous_id: Optional[int] = None
+        if track.global_id is not None:
+            previous_id = self.resolve(track.global_id)
+            entity = self.entities.get(previous_id)
+            if entity is not None:
+                entity.active_tracks.pop((channel, track.local_id), None)
+                entity.channels = {key[0] for key in entity.active_tracks}
+        track.global_id = None
+        track.assignment_state = state
+        track.assignment_source = state
+        track.assignment_committed = False
+        track.assignment_confirmation_streak = 0
+        track.helmet_code_conflict = state == "helmet_code_conflict"
+        return previous_id
+
+    def reconcile_helmet_code_assignments(
+        self,
+        trackers: dict[int, "LocalPersonTracker"],
+        now: float,
+        event_logger: Optional[EventLogger] = None,
+    ) -> None:
+        """Bind stable local hat codes to global identities under camera constraints."""
+        with self.lock:
+            # Remove old leases before resolving the current set. A track must be
+            # visually fresh to occupy a code on a camera. Helmet-code entities
+            # are additionally restricted to tracks currently visible in the
+            # local trackers, so their channel set always describes the present
+            # location rather than a missed-track grace period.
+            fresh_visible_keys = {
+                (channel, track.local_id)
+                for channel, tracker in trackers.items()
+                for track in tracker.visible_tracks()
+                if now - track.last_seen_at <= ACTIVE_TRACK_MAX_AGE_SECONDS
+            }
+            for entity in self.entities.values():
+                entity.active_tracks = {
+                    key: seen_at
+                    for key, seen_at in entity.active_tracks.items()
+                    if now - seen_at <= ACTIVE_TRACK_MAX_AGE_SECONDS
+                    and (
+                        entity.helmet_code is None
+                        or key in fresh_visible_keys
+                    )
+                }
+                entity.channels = {key[0] for key in entity.active_tracks}
+
+            candidates_by_code: dict[
+                int, list[tuple[int, LocalPersonTrack, float]]
+            ] = {}
+            all_candidates: list[tuple[int, LocalPersonTrack, int]] = []
+            for channel, tracker in trackers.items():
+                for track in tracker.visible_tracks():
+                    if not track.confirmed or track.helmet_code is None:
+                        continue
+                    if now - track.last_seen_at > ACTIVE_TRACK_MAX_AGE_SECONDS:
+                        continue
+                    code = int(track.helmet_code)
+                    strength = self._helmet_candidate_strength(channel, track, code)
+                    candidates_by_code.setdefault(code, []).append(
+                        (channel, track, strength)
+                    )
+                    all_candidates.append((channel, track, code))
+
+            selected_by_code: dict[int, set[TrackKey]] = {
+                code: self._best_helmet_candidate_subset(candidates)
+                for code, candidates in candidates_by_code.items()
+            }
+
+            # First detach rejected candidates so selected assignments cannot
+            # coexist with a stale contradictory lease.
+            for channel, track, code in all_candidates:
+                key = (channel, track.local_id)
+                if key in selected_by_code.get(code, set()):
+                    continue
+                previous_state = track.assignment_state
+                previous_id = self._unbind_helmet_track(
+                    channel,
+                    track,
+                    "helmet_code_conflict",
+                )
+                if previous_state != "helmet_code_conflict":
+                    self.total_helmet_code_conflicts += 1
+                    if event_logger is not None:
+                        event_logger.log(
+                            "HELMET_CODE_CONFLICT",
+                            previous_id,
+                            channel,
+                            track.local_id,
+                            confidence=track.helmet_code_confidence,
+                            details=(
+                                f"code={code} bits={track.helmet_code_bits} "
+                                "same-channel duplicate or disallowed simultaneous camera"
+                            ),
+                        )
+
+            for code, candidates in candidates_by_code.items():
+                selected_keys = selected_by_code.get(code, set())
+                if not selected_keys:
+                    continue
+                representative = max(
+                    (item for item in candidates if (item[0], item[1].local_id) in selected_keys),
+                    key=lambda item: item[2],
+                )
+                entity, created = self._helmet_entity_for_code(
+                    code,
+                    representative[1].helmet_code_bits,
+                    representative[1].helmet_code_confidence,
+                    now,
+                )
+                if created and event_logger is not None:
+                    event_logger.log(
+                        "HELMET_PERSON_CREATED",
+                        entity.person_id,
+                        representative[0],
+                        representative[1].local_id,
+                        confidence=representative[1].helmet_code_confidence,
+                        details=f"code={code} bits={representative[1].helmet_code_bits}",
+                    )
+
+                for channel, track, strength in candidates:
+                    key = (channel, track.local_id)
+                    if key not in selected_keys:
+                        continue
+                    previous_id = (
+                        None if track.global_id is None else self.resolve(track.global_id)
+                    )
+                    previous_state = track.assignment_state
+                    if previous_id is not None and previous_id != entity.person_id:
+                        previous_entity = self.entities.get(previous_id)
+                        if previous_entity is not None:
+                            previous_entity.active_tracks.pop(key, None)
+                            previous_entity.channels = {
+                                active_key[0]
+                                for active_key in previous_entity.active_tracks
+                            }
+
+                    prior_channels = set(entity.channels)
+                    self._bind_track(
+                        track,
+                        entity.person_id,
+                        channel,
+                        now,
+                        "helmet_code",
+                        track.helmet_code_confidence,
+                        -1.0,
+                        track.helmet_code_confidence,
+                    )
+                    track.assignment_committed = True
+                    track.helmet_code_conflict = False
+                    entity.state = "confirmed"
+                    entity.helmet_code = code
+                    entity.helmet_code_bits = track.helmet_code_bits
+                    entity.helmet_code_confidence = max(
+                        entity.helmet_code_confidence,
+                        track.helmet_code_confidence,
+                    )
+                    entity.helmet_last_channel = channel
+                    entity.helmet_last_local_id = track.local_id
+                    entity.observations += 1
+
+                    newly_bound = previous_id != entity.person_id
+                    returned_from_conflict = previous_state == "helmet_code_conflict"
+                    entered_new_channel = channel not in prior_channels
+                    if event_logger is not None and (
+                        newly_bound or returned_from_conflict or entered_new_channel
+                    ):
+                        event_logger.log(
+                            "HELMET_CODE_ASSIGNED",
+                            entity.person_id,
+                            channel,
+                            track.local_id,
+                            best_similarity=strength,
+                            confidence=track.helmet_code_confidence,
+                            details=(
+                                f"code={code} bits={track.helmet_code_bits} "
+                                f"active_channels={sorted(entity.channels)}"
+                            ),
+                        )
+
+    def mark_behavior_flag(
+        self,
+        person_id: int,
+        channel: int,
+        now: float,
+        reason: str,
+        score: int,
+        source_zone: str,
+    ) -> None:
+        with self.lock:
+            person_id = self.resolve(person_id)
+            entity = self.entities.get(person_id)
+            if entity is None:
+                return
+            entity.behavior_flagged = True
+            if entity.behavior_flagged_at < 0.0:
+                entity.behavior_flagged_at = now
+                entity.behavior_reason = reason
+                entity.behavior_score = score
+                entity.behavior_source_channel = channel
+                entity.behavior_source_zone = source_zone
+            else:
+                entity.behavior_score = max(entity.behavior_score, score)
+
+    def _canonical_entities(self) -> list[PersonEntity]:
+        return [
+            entity
+            for person_id, entity in self.entities.items()
+            if self.resolve(person_id) == person_id
+        ]
+
+    @staticmethod
+    def _prototype_scores(query: np.ndarray, prototypes: list[Prototype]) -> list[float]:
+        return [cosine_similarity(query, prototype.embedding) for prototype in prototypes]
+
+    @staticmethod
+    def _mode_aware_score(scores: list[float], best_weight: float) -> float:
+        if not scores:
+            return -1.0
+        best = max(scores)
+        support = topk_mean(scores, k=3)
+        return best_weight * best + (1.0 - best_weight) * support
+
+    def _entity_score(
+        self,
+        query: np.ndarray,
+        entity: PersonEntity,
+        query_camera: int,
+    ) -> float:
+        trusted = entity.trusted_prototypes
+        if trusted:
+            all_scores = self._prototype_scores(query, trusted)
+            all_score = self._mode_aware_score(all_scores, best_weight=0.75)
+            same_camera = [p for p in trusted if p.camera_id == query_camera]
+            if same_camera:
+                camera_score = self._mode_aware_score(
+                    self._prototype_scores(query, same_camera),
+                    best_weight=0.85,
+                )
+                return 0.75 * camera_score + 0.25 * all_score
+            return all_score
+
+        # Provisional identities can be matched using candidate prototypes, but
+        # those candidates are never used to update other confirmed banks.
+        if entity.state == "provisional" and entity.candidate_prototypes:
+            return self._mode_aware_score(
+                self._prototype_scores(query, entity.candidate_prototypes),
+                best_weight=0.80,
+            )
+        return -1.0
+
+    @staticmethod
+    def _entity_has_camera_prototype(entity: PersonEntity, camera_id: int) -> bool:
+        return any(
+            prototype.camera_id == camera_id
+            for prototype in (
+                entity.trusted_prototypes or entity.candidate_prototypes
+            )
+        )
+
+    def _entity_support_count(
+        self,
+        sample_embeddings: list[np.ndarray],
+        entity: PersonEntity,
+        query_camera: int,
+        threshold: float,
+    ) -> int:
+        return sum(
+            self._entity_score(sample, entity, query_camera) >= threshold
+            for sample in sample_embeddings
+        )
+
+    @staticmethod
+    def _all_entity_prototypes(entity: PersonEntity) -> list[Prototype]:
+        return (
+            list(entity.trusted_prototypes)
+            if entity.trusted_prototypes
+            else list(entity.candidate_prototypes)
+        )
+
+    def _symmetric_entity_similarity(
+        self,
+        first: PersonEntity,
+        second: PersonEntity,
+    ) -> float:
+        first_prototypes = self._all_entity_prototypes(first)
+        second_prototypes = self._all_entity_prototypes(second)
+        if not first_prototypes or not second_prototypes:
+            return -1.0
+
+        # Entity merging is triggered by a matching appearance mode (for example
+        # a rear-view prototype shared by two otherwise front/back-separated
+        # banks). Reliability comes from the independent multi-frame support
+        # requirement, not from averaging unrelated pose modes together.
+        return max(
+            cosine_similarity(first_prototype.embedding, second_prototype.embedding)
+            for first_prototype in first_prototypes
+            for second_prototype in second_prototypes
+        )
+
+    def _assignment_physically_possible(
+        self,
+        entity: PersonEntity,
+        channel: int,
+        track_key: TrackKey,
+        now: float,
+    ) -> bool:
+        for key, seen_at in entity.active_tracks.items():
+            if key == track_key:
+                continue
+            if now - seen_at > SIMULTANEOUS_CONFLICT_TOLERANCE_SECONDS:
+                continue
+            active_channel = key[0]
+            if active_channel == channel:
+                return False
+            if not cameras_can_share_person(active_channel, channel):
+                return False
+        return True
+
+    def _active_same_camera_conflict(
+        self,
+        entity: PersonEntity,
+        channel: int,
+        track_key: TrackKey,
+        now: float,
+    ) -> bool:
+        return not self._assignment_physically_possible(
+            entity, channel, track_key, now
+        )
+
+    def _rank_entities(
+        self,
+        query: np.ndarray,
+        channel: int,
+        track_key: TrackKey,
+        now: float,
+    ) -> list[tuple[int, float]]:
+        ranked: list[tuple[int, float]] = []
+        for entity in self._canonical_entities():
+            if not self._assignment_physically_possible(
+                entity, channel, track_key, now
+            ):
+                continue
+            score = self._entity_score(query, entity, channel)
+            if score > -1.0:
+                ranked.append((entity.person_id, score))
+        ranked.sort(key=lambda item: item[1], reverse=True)
+        return ranked
+
+    def _new_prototype(
+        self,
+        embedding: np.ndarray,
+        camera_id: int,
+        quality: float,
+        support: int,
+        now: float,
+        origin_person_id: int,
+        contributor_track: Optional[TrackKey] = None,
+    ) -> Prototype:
+        prototype = Prototype(
+            embedding=l2_normalize(embedding),
+            camera_id=camera_id,
+            quality=float(np.clip(quality, 0.0, 1.0)),
+            support=0,
+            created_at=now,
+            last_updated_at=now,
+            origin_person_id=origin_person_id,
+        )
+        if contributor_track is not None:
+            prototype.add_contribution(
+                contributor_track, embedding, quality, now, count=max(1, support)
+            )
+        else:
+            prototype.support = max(1, support)
+        return prototype
+
+    def _bind_track(
+        self,
+        track: LocalPersonTrack,
+        person_id: int,
+        channel: int,
+        now: float,
+        source: str,
+        best: float = -1.0,
+        second: float = -1.0,
+        margin: float = 0.0,
+    ) -> int:
+        person_id = self.resolve(person_id)
+        previous_id = track.global_id
+        if previous_id is None or self.resolve(previous_id) != person_id:
+            track.assignment_assigned_at = now
+            track.assignment_confirmation_streak = 1
+        else:
+            track.assignment_confirmation_streak += 1
+        track.global_id = person_id
+        track.assignment_last_confirmed_at = now
+        track.assignment_similarity = best
+        track.assignment_second = second
+        track.assignment_margin = margin
+        track.assignment_source = source
+        track.assignment_state = source
+        track.assignment_committed = (
+            track.assignment_committed
+            or track.assignment_confirmation_streak >= IDENTITY_COMMIT_FRAMES
+        )
+        track.replacement_candidate_id = None
+        track.replacement_candidate_streak = 0
+        track.detached_from_person_id = None
+        entity = self.entities.get(person_id)
+        if entity is not None:
+            entity.active_tracks[(channel, track.local_id)] = now
+            entity.channels.add(channel)
+            entity.last_seen_at = now
+            if track.behavior_flagged:
+                entity.behavior_flagged = True
+                if entity.behavior_flagged_at < 0.0:
+                    entity.behavior_flagged_at = track.behavior_flagged_at
+                    entity.behavior_reason = track.behavior_reason
+                    entity.behavior_score = track.behavior_score
+                    entity.behavior_source_channel = channel
+                    entity.behavior_source_zone = track.behavior_source_zone
+            elif entity.behavior_flagged:
+                track.behavior_flagged = True
+                track.behavior_flagged_at = entity.behavior_flagged_at
+                track.behavior_reason = entity.behavior_reason
+                track.behavior_score = entity.behavior_score
+                track.behavior_source_zone = entity.behavior_source_zone
+        return person_id
+
+    def _identity_assignment(
+        self,
+        channel: int,
+        track: LocalPersonTrack,
+        now: float,
+    ) -> Optional[IdentityAssignment]:
+        if track.global_id is None:
+            return None
+        return IdentityAssignment(
+            person_id=self.resolve(track.global_id),
+            track_key=(channel, track.local_id),
+            assigned_at=track.assignment_assigned_at or track.first_seen_at,
+            # Physical simultaneity follows the local track's current visual
+            # presence, not whether the latest crop cleared a ReID threshold.
+            last_confirmed_at=max(
+                track.assignment_last_confirmed_at, track.last_seen_at
+            ),
+            reid_similarity=track.assignment_similarity,
+            second_best_similarity=track.assignment_second,
+            margin=track.assignment_margin,
+            sample_support=track.sample_count,
+            track_quality=track.mean_quality,
+            track_age=max(0.0, now - track.first_seen_at),
+            source=track.assignment_source,
+            committed=track.assignment_committed,
+            confidence=track.confidence,
+        )
+
+    def _create_provisional_person(
+        self,
+        track: LocalPersonTrack,
+        channel: int,
+        now: float,
+        *,
+        creation_state: str = "provisional_new",
+    ) -> int:
+        query = track.query_embedding()
+        person_id = self.next_person_id
+        self.next_person_id += 1
+        self.parent[person_id] = person_id
+        initial_support = max(1, min(track.sample_count, BANK_PROMOTION_SUPPORT))
+        entity = PersonEntity(
+            person_id=person_id,
+            created_at=now,
+            last_seen_at=now,
+            state="provisional",
+            provisional_until=now + PROVISIONAL_WINDOW_SECONDS,
+            active_tracks={(channel, track.local_id): now},
+            channels={channel},
+            observations=track.sample_count,
+        )
+        if query is not None:
+            entity.candidate_prototypes.append(
+                self._new_prototype(
+                    embedding=query,
+                    camera_id=channel,
+                    quality=track.mean_quality,
+                    support=initial_support,
+                    now=now,
+                    origin_person_id=person_id,
+                    contributor_track=(channel, track.local_id),
+                )
+            )
+        self.entities[person_id] = entity
+        self.total_created += 1
+        self._bind_track(
+            track, person_id, channel, now, creation_state, -1.0, -1.0, 0.0
+        )
+        return person_id
+
+    def _add_cannot_link(self, first_id: int, second_id: int) -> None:
+        first_root = self.resolve(first_id)
+        second_root = self.resolve(second_id)
+        if first_root != second_root:
+            self.cannot_link_pairs.add(frozenset((first_root, second_root)))
+
+    def are_cannot_linked(self, first_id: int, second_id: int) -> bool:
+        first_root = self.resolve(first_id)
+        second_root = self.resolve(second_id)
+        return frozenset((first_root, second_root)) in self.cannot_link_pairs
+
+    def _add_track_cannot_link(
+        self, first: TrackKey, second: TrackKey, now: float
+    ) -> None:
+        if first == second:
+            return
+        self.track_cannot_links[frozenset((first, second))] = (
+            now + TRACK_CANNOT_LINK_TTL_SECONDS
+        )
+
+    def _prune_track_cannot_links(
+        self, trackers: dict[int, LocalPersonTracker], now: float
+    ) -> None:
+        active_keys = {
+            (channel, track.local_id)
+            for channel, tracker in trackers.items()
+            for track in tracker.tracks.values()
+        }
+        self.track_cannot_links = {
+            pair: expires_at
+            for pair, expires_at in self.track_cannot_links.items()
+            if expires_at >= now and all(key in active_keys for key in pair)
+        }
+
+    def update_cannot_links(
+        self,
+        trackers: dict[int, LocalPersonTracker],
+        frame_sizes: dict[int, tuple[int, int]],
+        now: Optional[float] = None,
+    ) -> None:
+        now = perf_counter() if now is None else now
+        with self.lock:
+            self._prune_track_cannot_links(trackers, now)
+            for channel, tracker in trackers.items():
+                frame_size = frame_sizes.get(channel)
+                if frame_size is None:
+                    continue
+                frame_width, frame_height = frame_size
+                visible = [
+                    track
+                    for track in tracker.visible_tracks()
+                    if track.confirmed and track.global_id is not None
+                ]
+                for left_index in range(len(visible)):
+                    for right_index in range(left_index + 1, len(visible)):
+                        left_track = visible[left_index]
+                        right_track = visible[right_index]
+                        left_key = (channel, left_track.local_id)
+                        right_key = (channel, right_track.local_id)
+                        overlap = box_iou(left_track.box, right_track.box)
+                        containment = smaller_box_containment(
+                            left_track.box, right_track.box
+                        )
+                        center_distance = normalized_center_distance(
+                            left_track.box,
+                            right_track.box,
+                            frame_width,
+                            frame_height,
+                        )
+                        clearly_distinct = (
+                            overlap <= CANNOT_LINK_MAX_IOU
+                            and containment < SAME_CHANNEL_DUPLICATE_CONTAINMENT
+                            and center_distance >= CANNOT_LINK_MIN_CENTER_DISTANCE
+                        )
+                        if not clearly_distinct:
+                            continue
+                        self._add_track_cannot_link(left_key, right_key, now)
+
+                        left_id = self.resolve(left_track.global_id)  # type: ignore[arg-type]
+                        right_id = self.resolve(right_track.global_id)  # type: ignore[arg-type]
+                        if left_id == right_id:
+                            continue
+                        left_entity = self.entities.get(left_id)
+                        right_entity = self.entities.get(right_id)
+                        # Escalate to a persistent person-level cannot-link only
+                        # when both identities are independently confirmed and
+                        # both assignment edges have committed.
+                        if (
+                            left_entity is not None
+                            and right_entity is not None
+                            and left_entity.state == "confirmed"
+                            and right_entity.state == "confirmed"
+                            and left_track.assignment_committed
+                            and right_track.assignment_committed
+                        ):
+                            self._add_cannot_link(left_id, right_id)
+
+    def _same_camera_spatial_owner(
+        self,
+        track: LocalPersonTrack,
+        channel: int,
+        tracker: LocalPersonTracker,
+    ) -> tuple[Optional[int], float]:
+        query = track.query_embedding()
+        best_person_id: Optional[int] = None
+        best_score = -1.0
+        for other in tracker.tracks.values():
+            if other.local_id == track.local_id or other.global_id is None:
+                continue
+            other_person_id = self.resolve(other.global_id)
+            expanded_iou = box_iou(
+                expanded_box(other.box, SPATIAL_OWNER_EXPANSION),
+                track.box,
+            )
+            direct_iou = box_iou(other.box, track.box)
+            # Frame-normalized distance is approximated from the current boxes;
+            # the tracker-level second pass already provides the stricter motion
+            # association before this registry-level safety net is reached.
+            other_center = box_center(other.box)
+            track_center = box_center(track.box)
+            other_scale = max(
+                1.0,
+                other.box[2] - other.box[0],
+                other.box[3] - other.box[1],
+            )
+            center_distance = math.hypot(
+                other_center[0] - track_center[0],
+                other_center[1] - track_center[1],
+            ) / other_scale
+            reid = -1.0
+            other_query = other.query_embedding()
+            if query is not None and other_query is not None:
+                reid = cosine_similarity(query, other_query)
+
+            plausible = (
+                expanded_iou >= SPATIAL_OWNER_MIN_EXPANDED_IOU
+                and (
+                    other.misses > 0
+                    or direct_iou >= SPATIAL_OWNER_MIN_DIRECT_IOU
+                    or reid >= SPATIAL_OWNER_MIN_REID
+                    or center_distance <= SPATIAL_OWNER_MAX_CENTER_DISTANCE
+                )
+            )
+            if not plausible:
+                continue
+            score = 0.55 * expanded_iou + 0.25 * direct_iou + 0.20 * max(0.0, reid)
+            if score > best_score:
+                best_score = score
+                best_person_id = other_person_id
+        return best_person_id, best_score
+
+    def _has_same_camera_spatial_blocker(
+        self,
+        track: LocalPersonTrack,
+        tracker: LocalPersonTracker,
+    ) -> bool:
+        query = track.query_embedding()
+        for other in tracker.tracks.values():
+            if other.local_id == track.local_id:
+                continue
+            expanded_iou = box_iou(
+                expanded_box(other.box, SPATIAL_OWNER_EXPANSION),
+                track.box,
+            )
+            direct_iou = box_iou(other.box, track.box)
+            other_center = box_center(other.box)
+            track_center = box_center(track.box)
+            other_scale = max(
+                1.0,
+                other.box[2] - other.box[0],
+                other.box[3] - other.box[1],
+            )
+            center_distance = math.hypot(
+                other_center[0] - track_center[0],
+                other_center[1] - track_center[1],
+            ) / other_scale
+            reid = -1.0
+            other_query = other.query_embedding()
+            if query is not None and other_query is not None:
+                reid = cosine_similarity(query, other_query)
+            if (
+                expanded_iou >= SPATIAL_OWNER_MIN_EXPANDED_IOU
+                and (
+                    other.misses > 0
+                    or direct_iou >= SPATIAL_OWNER_MIN_DIRECT_IOU
+                    or center_distance <= SPATIAL_OWNER_MAX_CENTER_DISTANCE
+                    or reid >= SPATIAL_OWNER_MIN_REID
+                )
+            ):
+                return True
+        return False
+
+    @staticmethod
+    def _assignment_pair_compatible(
+        first: IdentityAssignment,
+        second: IdentityAssignment,
+    ) -> bool:
+        first_channel = first.track_key[0]
+        second_channel = second.track_key[0]
+        if first_channel == second_channel:
+            return False
+        if (
+            abs(first.last_confirmed_at - second.last_confirmed_at)
+            > SIMULTANEOUS_CONFLICT_TOLERANCE_SECONDS
+        ):
+            return True
+        return cameras_can_share_person(first_channel, second_channel)
+
+    def _best_feasible_assignments(
+        self, assignments: list[IdentityAssignment]
+    ) -> set[TrackKey]:
+        if len(assignments) <= 1:
+            return {assignment.track_key for assignment in assignments}
+        best_keys: set[TrackKey] = set()
+        best_score = -1.0
+        # Active duplicates are normally very small sets. Exhaustive subset
+        # selection gives the globally strongest physically feasible set.
+        for size in range(1, len(assignments) + 1):
+            for subset in combinations(assignments, size):
+                if not all(
+                    self._assignment_pair_compatible(first, second)
+                    for first, second in combinations(subset, 2)
+                ):
+                    continue
+                score = sum(item.strength for item in subset) + 0.015 * len(subset)
+                if score > best_score:
+                    best_score = score
+                    best_keys = {item.track_key for item in subset}
+        return best_keys
+
+    def _rollback_track_contributions(
+        self, person_id: int, track_key: TrackKey
+    ) -> int:
+        person_id = self.resolve(person_id)
+        entity = self.entities.get(person_id)
+        if entity is None:
+            return 0
+        removed = 0
+        retained_trusted: list[Prototype] = []
+        for prototype in entity.trusted_prototypes:
+            removed += prototype.remove_contributor(track_key)
+            if prototype.support > 0:
+                retained_trusted.append(prototype)
+        entity.trusted_prototypes = retained_trusted
+        retained_candidates: list[Prototype] = []
+        for prototype in entity.candidate_prototypes:
+            removed += prototype.remove_contributor(track_key)
+            if prototype.support > 0:
+                retained_candidates.append(prototype)
+        entity.candidate_prototypes = retained_candidates
+        return removed
+
+    def _detach_assignment(
+        self,
+        channel: int,
+        track: LocalPersonTrack,
+        now: float,
+        reason: str,
+        event_logger: Optional[EventLogger] = None,
+    ) -> None:
+        if track.global_id is None:
+            return
+        person_id = self.resolve(track.global_id)
+        track_key = (channel, track.local_id)
+        entity = self.entities.get(person_id)
+        if entity is not None:
+            entity.active_tracks.pop(track_key, None)
+            entity.channels = {key[0] for key in entity.active_tracks}
+        removed_contributions = self._rollback_track_contributions(
+            person_id, track_key
+        )
+        track.detached_from_person_id = person_id
+        track.global_id = None
+        track.assignment_state = "detached_conflict"
+        track.assignment_source = "detached_conflict"
+        track.assignment_committed = False
+        track.assignment_confirmation_streak = 0
+        track.replacement_candidate_id = None
+        track.replacement_candidate_streak = 0
+        track.identity_quarantine_until = now + DETACHED_TRACK_QUARANTINE_SECONDS
+        self.total_assignment_detaches += 1
+
+        # A tracking-only provisional entity can become empty after its sole
+        # erroneous edge is detached. Remove that empty shell from the bank.
+        if (
+            entity is not None
+            and entity.state == "provisional"
+            and not entity.active_tracks
+            and not entity.trusted_prototypes
+            and not entity.candidate_prototypes
+        ):
+            self.entities.pop(person_id, None)
+            self.parent.pop(person_id, None)
+
+        if event_logger is not None:
+            event_logger.log(
+                "IDENTITY_DETACHED",
+                person_id,
+                channel,
+                track.local_id,
+                best_similarity=track.assignment_similarity,
+                second_similarity=track.assignment_second,
+                margin=track.assignment_margin,
+                quality=track.mean_quality,
+                confidence=track.confidence,
+                details=(
+                    f"reason={reason} quarantine={DETACHED_TRACK_QUARANTINE_SECONDS:.1f}s "
+                    f"rolled_back={removed_contributions}"
+                ),
+            )
+
+    def resolve_active_identity_conflicts(
+        self,
+        trackers: dict[int, LocalPersonTracker],
+        now: float,
+        event_logger: Optional[EventLogger] = None,
+    ) -> int:
+        with self.lock:
+            grouped: dict[int, list[tuple[int, LocalPersonTrack, IdentityAssignment]]] = {}
+            for channel, tracker in trackers.items():
+                for track in tracker.visible_tracks():
+                    if not track.confirmed or track.global_id is None:
+                        continue
+                    assignment = self._identity_assignment(channel, track, now)
+                    if assignment is None:
+                        continue
+                    grouped.setdefault(assignment.person_id, []).append(
+                        (channel, track, assignment)
+                    )
+
+            detached = 0
+            for person_id, entries in grouped.items():
+                if len(entries) <= 1:
+                    continue
+                keep_keys = self._best_feasible_assignments(
+                    [assignment for _, _, assignment in entries]
+                )
+                for channel, track, assignment in entries:
+                    if assignment.track_key in keep_keys:
+                        continue
+                    reason = "incompatible_camera_duplicate"
+                    same_channel_kept = [
+                        kept_track
+                        for kept_channel, kept_track, kept_assignment in entries
+                        if kept_assignment.track_key in keep_keys
+                        and kept_channel == channel
+                    ]
+                    if same_channel_kept:
+                        overlap = max(
+                            box_iou(track.box, kept.box) for kept in same_channel_kept
+                        )
+                        containment = max(
+                            smaller_box_containment(track.box, kept.box)
+                            for kept in same_channel_kept
+                        )
+                        if (
+                            overlap >= SAME_CHANNEL_DUPLICATE_IOU
+                            or containment >= SAME_CHANNEL_DUPLICATE_CONTAINMENT
+                        ):
+                            reason = "same_channel_duplicate_fragment"
+                        else:
+                            reason = "same_channel_distinct_people"
+                            for kept in same_channel_kept:
+                                self._add_track_cannot_link(
+                                    (channel, track.local_id),
+                                    (channel, kept.local_id),
+                                    now,
+                                )
+                    self._detach_assignment(
+                        channel, track, now, reason, event_logger
+                    )
+                    detached += 1
+            self.total_conflict_passes += 1
+            return detached
+
+    def assign_or_defer(
+        self,
+        track: LocalPersonTrack,
+        channel: int,
+        now: float,
+        tracker: LocalPersonTracker,
+    ) -> PersonAssignment:
+        track_key = (channel, track.local_id)
+        with self.lock:
+            query = track.query_embedding()
+
+            if track.global_id is not None:
+                person_id = self.resolve(track.global_id)
+                track.global_id = person_id
+                current_entity = self.entities.get(person_id)
+                current_score = (
+                    -1.0
+                    if query is None or current_entity is None
+                    else self._entity_score(query, current_entity, channel)
+                )
+
+                # The local trajectory renews its identity lease while it is
+                # visibly active, even when occlusion makes the current ReID
+                # crop weak. ReID controls replacement and memory admission,
+                # not basic physical occupancy of an already assigned track.
+                track.assignment_last_confirmed_at = now
+                if current_score >= RETAIN_ASSIGNMENT_THRESHOLD:
+                    track.assignment_similarity = current_score
+                track.assignment_confirmation_streak += 1
+                track.assignment_committed = (
+                    track.assignment_committed
+                    or track.assignment_confirmation_streak >= IDENTITY_COMMIT_FRAMES
+                )
+                if current_entity is not None:
+                    current_entity.active_tracks[track_key] = now
+                    current_entity.channels.add(channel)
+                    current_entity.last_seen_at = now
+
+                # Identity replacement uses a much stricter threshold and must
+                # remain the same best alternative for several updates.
+                if query is not None:
+                    alternatives = [
+                        item for item in self._rank_entities(query, channel, track_key, now)
+                        if item[0] != person_id
+                    ]
+                    if alternatives:
+                        replacement_id, replacement_score = alternatives[0]
+                        if (
+                            replacement_score >= REPLACE_ASSIGNMENT_THRESHOLD
+                            and replacement_score
+                            >= max(0.0, current_score) + LEASE_REPLACEMENT_MARGIN
+                        ):
+                            if track.replacement_candidate_id == replacement_id:
+                                track.replacement_candidate_streak += 1
+                            else:
+                                track.replacement_candidate_id = replacement_id
+                                track.replacement_candidate_streak = 1
+                            if track.replacement_candidate_streak >= IDENTITY_REPLACE_FRAMES:
+                                old_entity = self.entities.get(person_id)
+                                if old_entity is not None:
+                                    old_entity.active_tracks.pop(track_key, None)
+                                    old_entity.channels = {
+                                        key[0] for key in old_entity.active_tracks
+                                    }
+                                self._rollback_track_contributions(person_id, track_key)
+                                self._bind_track(
+                                    track, replacement_id, channel, now,
+                                    "identity_replaced", replacement_score,
+                                    current_score, replacement_score - current_score,
+                                )
+                                self.total_identity_replacements += 1
+                                return PersonAssignment(
+                                    replacement_id, "identity_replaced",
+                                    replacement_score, current_score,
+                                    replacement_score - current_score,
+                                )
+                        else:
+                            track.replacement_candidate_id = None
+                            track.replacement_candidate_streak = 0
+                return PersonAssignment(
+                    person_id, "already_assigned", current_score, -1.0,
+                    track.assignment_margin,
+                )
+
+            # A new local fragment sitting on top of an existing same-camera
+            # person inherits that person before global open-set matching.
+            owner_id, owner_score = self._same_camera_spatial_owner(
+                track, channel, tracker
+            )
+            if owner_id is not None:
+                # A fragment detached from this exact owner must not reconnect
+                # every frame while the stronger same-camera track is still
+                # present. It remains a local P? duplicate until that owner
+                # disappears, after which normal ReID recovery may proceed.
+                if track.detached_from_person_id == owner_id:
+                    track.assignment_state = "duplicate_suppressed"
+                    self.total_deferred += 1
+                    return PersonAssignment(
+                        None, "duplicate_suppressed", owner_score, -1.0, owner_score
+                    )
+                entity = self.entities.get(owner_id)
+                if entity is not None:
+                    self._bind_track(
+                        track, owner_id, channel, now, "spatial_recovery",
+                        owner_score, -1.0, owner_score,
+                    )
+                    return PersonAssignment(
+                        owner_id,
+                        "spatial_recovery",
+                        owner_score,
+                        -1.0,
+                        owner_score,
+                    )
+
+            # Far-away or seated people can be locally stable while never
+            # producing a crop that clears the ReID sample gate. Give such a
+            # trajectory a provisional tracking identity, but no prototype;
+            # later high-quality observations can seed its candidate bank.
+            if query is None:
+                spatially_blocked = self._has_same_camera_spatial_blocker(track, tracker)
+                quarantine_active = now < track.identity_quarantine_until
+                if (
+                    track.is_stable_tracking_only(now)
+                    and not spatially_blocked
+                    and not quarantine_active
+                ):
+                    person_id = self._create_provisional_person(
+                        track,
+                        channel,
+                        now,
+                        creation_state="tracking_only_provisional",
+                    )
+                    return PersonAssignment(
+                        person_id,
+                        "tracking_only_provisional",
+                        -1.0,
+                        -1.0,
+                        0.0,
+                    )
+                track.assignment_state = (
+                    "detached_quarantine"
+                    if quarantine_active
+                    else ("spatially_blocked" if spatially_blocked else "collecting_low_quality")
+                )
+                self.total_deferred += 1
+                return PersonAssignment(None, track.assignment_state, -1.0, -1.0, 0.0)
+
+            ranked = self._rank_entities(query, channel, track_key, now)
+            best_id, best = ranked[0] if ranked else (None, -1.0)
+            second = ranked[1][1] if len(ranked) > 1 else -1.0
+            margin = best - second if best_id is not None else 0.0
+            track.assignment_best = best
+            track.assignment_second = second
+            track.assignment_margin = margin
+
+            stable_track = track.is_stable_for_identity(now)
+            enough_for_assignment = (
+                track.sample_count >= TRACKLET_MIN_ASSIGN_SAMPLES
+                or (
+                    stable_track
+                    and track.sample_count >= STABLE_TRACK_MIN_ASSIGN_SAMPLES
+                )
+            )
+            enough_for_new = (
+                track.sample_count >= TRACKLET_MIN_NEW_PERSON_SAMPLES
+                or (
+                    stable_track
+                    and track.sample_count >= STABLE_TRACK_MIN_NEW_PERSON_SAMPLES
+                )
+            )
+            timed_out = now - track.first_seen_at >= TRACKLET_MAX_UNASSIGNED_SECONDS
+
+            assignment_threshold = self.assign_threshold
+            assignment_margin = self.assign_margin
+            if best_id is not None:
+                candidate_entity = self.entities[best_id]
+                if self._entity_has_camera_prototype(candidate_entity, channel):
+                    assignment_threshold = SAME_CAMERA_REACQUIRE_THRESHOLD
+                    assignment_margin = SAME_CAMERA_REACQUIRE_MARGIN
+                elif stable_track:
+                    assignment_threshold = min(
+                        assignment_threshold,
+                        STABLE_TRACK_ASSIGN_THRESHOLD,
+                    )
+                    assignment_margin = min(
+                        assignment_margin,
+                        STABLE_TRACK_ASSIGN_MARGIN,
+                    )
+
+            if (
+                enough_for_assignment
+                and best_id is not None
+                and best >= assignment_threshold
+                and (len(ranked) == 1 or margin >= assignment_margin)
+            ):
+                if assignment_threshold == SAME_CAMERA_REACQUIRE_THRESHOLD:
+                    assignment_source = "same_camera_reidentified"
+                elif stable_track and assignment_threshold <= STABLE_TRACK_ASSIGN_THRESHOLD:
+                    assignment_source = "stable_track_recognized"
+                else:
+                    assignment_source = "recognized"
+                self._bind_track(
+                    track, best_id, channel, now, assignment_source,
+                    best, second, margin,
+                )
+                self.total_recognized += 1
+                return PersonAssignment(
+                    best_id,
+                    assignment_source,
+                    best,
+                    second,
+                    margin,
+                )
+
+            clear_unknown = best_id is None or best < self.new_person_max_similarity
+            spatially_blocked = self._has_same_camera_spatial_blocker(track, tracker)
+            quarantine_active = now < track.identity_quarantine_until
+            if (
+                enough_for_new
+                and clear_unknown
+                and not spatially_blocked
+                and not quarantine_active
+            ):
+                person_id = self._create_provisional_person(
+                    track, channel, now, creation_state="new_provisional"
+                )
+                return PersonAssignment(person_id, "new_provisional", best, second, margin)
+
+            if quarantine_active:
+                track.assignment_state = "detached_quarantine"
+                self.total_deferred += 1
+                return PersonAssignment(
+                    None, "detached_quarantine", best, second, margin
+                )
+
+            if spatially_blocked:
+                track.assignment_state = "spatially_blocked"
+                self.total_deferred += 1
+                return PersonAssignment(
+                    None, "spatially_blocked", best, second, margin
+                )
+
+            # Time is not evidence of novelty. Ambiguous tracks remain P? until
+            # appearance or spatial evidence resolves them.
+            if timed_out:
+                track.assignment_state = "ambiguous_timeout"
+                self.total_deferred += 1
+                return PersonAssignment(None, "ambiguous_timeout", best, second, margin)
+
+            track.assignment_state = "ambiguous" if enough_for_assignment else "collecting"
+            self.total_deferred += 1
+            return PersonAssignment(None, track.assignment_state, best, second, margin)
+
+    def _nearest_prototype(
+        self,
+        embedding: np.ndarray,
+        prototypes: list[Prototype],
+        camera_id: Optional[int] = None,
+    ) -> tuple[Optional[Prototype], float]:
+        candidates = [
+            prototype
+            for prototype in prototypes
+            if camera_id is None or prototype.camera_id == camera_id
+        ]
+        if not candidates:
+            return None, -1.0
+        scored = [
+            (cosine_similarity(embedding, prototype.embedding), prototype)
+            for prototype in candidates
+        ]
+        score, prototype = max(scored, key=lambda item: item[0])
+        return prototype, score
+
+    def _trim_trusted_bank(self, entity: PersonEntity) -> None:
+        by_camera: dict[int, list[Prototype]] = {}
+        for prototype in entity.trusted_prototypes:
+            by_camera.setdefault(prototype.camera_id, []).append(prototype)
+
+        retained: list[Prototype] = []
+        for camera_id, prototypes in by_camera.items():
+            prototypes.sort(
+                key=lambda item: (item.support, item.quality, item.last_updated_at),
+                reverse=True,
+            )
+            retained.extend(prototypes[:BANK_MAX_TRUSTED_PER_CAMERA])
+        retained.sort(
+            key=lambda item: (item.support, item.quality, item.last_updated_at),
+            reverse=True,
+        )
+        entity.trusted_prototypes = retained[:BANK_MAX_TRUSTED_GLOBAL]
+
+    def _promote_candidates(self, entity: PersonEntity) -> int:
+        promoted = 0
+        remaining: list[Prototype] = []
+        for candidate in entity.candidate_prototypes:
+            if (
+                candidate.support >= BANK_PROMOTION_SUPPORT
+                and candidate.quality >= REID_MIN_BANK_QUALITY
+            ):
+                nearest, nearest_score = self._nearest_prototype(
+                    candidate.embedding,
+                    entity.trusted_prototypes,
+                    camera_id=candidate.camera_id,
+                )
+                if nearest is not None and nearest_score >= BANK_REDUNDANCY_THRESHOLD:
+                    nearest.absorb(candidate)
+                else:
+                    entity.trusted_prototypes.append(candidate)
+                promoted += 1
+            else:
+                remaining.append(candidate)
+        entity.candidate_prototypes = remaining[:BANK_MAX_CANDIDATES]
+        if promoted:
+            self.total_candidate_promotions += promoted
+            self._trim_trusted_bank(entity)
+            if entity.state == "provisional" and entity.trusted_prototypes:
+                entity.state = "confirmed"
+        return promoted
+
+    def _candidate_bank_update(
+        self,
+        entity: PersonEntity,
+        embedding: np.ndarray,
+        camera_id: int,
+        quality: float,
+        now: float,
+        track_key: TrackKey,
+    ) -> str:
+        nearest_trusted, trusted_score = self._nearest_prototype(
+            embedding, entity.trusted_prototypes, camera_id=camera_id
+        )
+        if nearest_trusted is not None and trusted_score >= BANK_REDUNDANCY_THRESHOLD:
+            nearest_trusted.add_contribution(
+                track_key, embedding, quality, now
+            )
+            return "trusted_updated"
+
+        nearest_candidate, candidate_score = self._nearest_prototype(
+            embedding, entity.candidate_prototypes, camera_id=camera_id
+        )
+        if nearest_candidate is not None and candidate_score >= BANK_CANDIDATE_CLUSTER_THRESHOLD:
+            nearest_candidate.add_contribution(
+                track_key, embedding, quality, now
+            )
+            return "candidate_supported"
+
+        entity.candidate_prototypes.append(
+            self._new_prototype(
+                embedding=embedding,
+                camera_id=camera_id,
+                quality=quality,
+                support=1,
+                now=now,
+                origin_person_id=entity.person_id,
+                contributor_track=track_key,
+            )
+        )
+        if len(entity.candidate_prototypes) > BANK_MAX_CANDIDATES:
+            entity.candidate_prototypes.sort(
+                key=lambda item: (item.support, item.quality, item.last_updated_at),
+                reverse=True,
+            )
+            entity.candidate_prototypes = entity.candidate_prototypes[:BANK_MAX_CANDIDATES]
+        return "candidate_added"
+
+    def observe_track(
+        self,
+        track: LocalPersonTrack,
+        channel: int,
+        now: float,
+    ) -> str:
+        query = track.query_embedding()
+        if track.global_id is None or query is None:
+            return "ignored"
+        with self.lock:
+            person_id = self.resolve(track.global_id)
+            track.global_id = person_id
+            entity = self.entities.get(person_id)
+            if entity is None:
+                return "missing_entity"
+
+            entity.active_tracks[(channel, track.local_id)] = now
+            entity.channels.add(channel)
+            entity.last_seen_at = now
+            entity.observations += 1
+
+            if now - track.last_bank_update_at < BANK_UPDATE_INTERVAL_SECONDS:
+                return "rate_limited"
+            latest_sample = track.latest_sample(REID_MIN_BANK_QUALITY)
+            if latest_sample is None:
+                self.total_rejected_bank_updates += 1
+                return "low_quality"
+
+            own_score = self._entity_score(latest_sample.embedding, entity, channel)
+            competing_scores = [
+                self._entity_score(latest_sample.embedding, other, channel)
+                for other in self._canonical_entities()
+                if other.person_id != person_id
+            ]
+            competitor = max(competing_scores, default=-1.0)
+            has_own_memory = bool(
+                entity.trusted_prototypes or entity.candidate_prototypes
+            )
+
+            # A tracking-only provisional identity has no ReID prototype yet.
+            # Its first later high-quality observation may seed the candidate
+            # bank unless it already looks like another known person.
+            if not has_own_memory and entity.state == "provisional":
+                if competitor >= self.assign_threshold:
+                    self.total_rejected_bank_updates += 1
+                    return f"seed_rejected competitor={competitor:.3f}"
+                result = self._candidate_bank_update(
+                    entity=entity,
+                    embedding=latest_sample.embedding,
+                    camera_id=channel,
+                    quality=latest_sample.quality,
+                    now=now,
+                    track_key=(channel, track.local_id),
+                )
+                track.last_bank_update_at = now
+                promoted = self._promote_candidates(entity)
+                if promoted:
+                    result += f" promoted={promoted}"
+                return "seeded_" + result
+
+            margin = own_score - competitor
+
+            # Provisional identities may collect their own continuous-track
+            # evidence before a trusted prototype exists, but once they have a
+            # candidate mode it must remain separated from competitors.
+            own_ok = (
+                entity.state == "provisional"
+                or own_score >= BANK_OWN_ADMISSION_THRESHOLD
+            )
+            if not own_ok or margin < BANK_COMPETITOR_MARGIN:
+                self.total_rejected_bank_updates += 1
+                return f"rejected own={own_score:.3f} margin={margin:.3f}"
+
+            result = self._candidate_bank_update(
+                entity=entity,
+                embedding=latest_sample.embedding,
+                camera_id=channel,
+                quality=latest_sample.quality,
+                now=now,
+                track_key=(channel, track.local_id),
+            )
+            track.last_bank_update_at = now
+            promoted = self._promote_candidates(entity)
+            if promoted:
+                result += f" promoted={promoted}"
+            return result
+
+    def mark_track_lost(self, channel: int, track: LocalPersonTrack) -> None:
+        if track.global_id is None:
+            return
+        with self.lock:
+            person_id = self.resolve(track.global_id)
+            entity = self.entities.get(person_id)
+            if entity is None:
+                return
+            entity.active_tracks.pop((channel, track.local_id), None)
+            entity.channels = {key[0] for key in entity.active_tracks}
+
+    def prune_active_references(self, now: float) -> None:
+        with self.lock:
+            for entity in self.entities.values():
+                entity.active_tracks = {
+                    key: seen_at
+                    for key, seen_at in entity.active_tracks.items()
+                    if now - seen_at <= ACTIVE_TRACK_MAX_AGE_SECONDS
+                }
+                entity.channels = {key[0] for key in entity.active_tracks}
+
+    def _merge_has_active_conflict(
+        self,
+        first_id: int,
+        second_id: int,
+        trackers: dict[int, LocalPersonTracker],
+    ) -> bool:
+        first_observations: list[tuple[int, float]] = []
+        second_observations: list[tuple[int, float]] = []
+        for channel, tracker in trackers.items():
+            for track in tracker.visible_tracks():
+                if track.global_id is None:
+                    continue
+                root = self.resolve(track.global_id)
+                if root == first_id:
+                    first_observations.append((channel, track.last_seen_at))
+                elif root == second_id:
+                    second_observations.append((channel, track.last_seen_at))
+        for first_channel, first_seen in first_observations:
+            for second_channel, second_seen in second_observations:
+                if (
+                    abs(first_seen - second_seen)
+                    > SIMULTANEOUS_CONFLICT_TOLERANCE_SECONDS
+                ):
+                    continue
+                if first_channel == second_channel:
+                    return True
+                if not cameras_can_share_person(first_channel, second_channel):
+                    return True
+        return False
+
+    def evaluate_merge(
+        self,
+        source_track: LocalPersonTrack,
+        source_channel: int,
+        target_track: LocalPersonTrack,
+        target_channel: int,
+        trackers: dict[int, LocalPersonTracker],
+        now: float,
+        reason: str,
+    ) -> tuple[bool, Optional[int], float, float, int, str]:
+        if source_track.global_id is None or target_track.global_id is None:
+            return False, None, -1.0, 0.0, 0, "unassigned"
+        source_id = self.resolve(source_track.global_id)
+        target_id = self.resolve(target_track.global_id)
+        if source_id == target_id:
+            return False, source_id, 1.0, 1.0, 0, "already_same"
+        if self.are_cannot_linked(source_id, target_id):
+            return False, None, -1.0, 0.0, 0, "cannot_link"
+        if self._merge_has_active_conflict(source_id, target_id, trackers):
+            self._add_cannot_link(source_id, target_id)
+            return False, None, -1.0, 0.0, 0, "active_same_camera_conflict"
+
+        source_entity = self.entities[source_id]
+        target_entity = self.entities[target_id]
+        source_query = source_track.query_embedding()
+        target_query = target_track.query_embedding()
+        if source_query is None or target_query is None:
+            return False, None, -1.0, 0.0, 0, "no_query"
+
+        forward = self._entity_score(source_query, target_entity, source_channel)
+        reverse = self._entity_score(target_query, source_entity, target_channel)
+        similarity = min(forward, reverse)
+
+        source_samples = source_track.sample_embeddings(REID_MIN_BANK_QUALITY)
+        target_samples = target_track.sample_embeddings(REID_MIN_BANK_QUALITY)
+        support_forward = self._entity_support_count(
+            source_samples, target_entity, source_channel, self.merge_threshold
+        )
+        support_reverse = self._entity_support_count(
+            target_samples, source_entity, target_channel, self.merge_threshold
+        )
+        support = max(support_forward, support_reverse)
+
+        # Compare the weaker side against alternative entities to establish a
+        # best-vs-second-best merge margin.
+        alternatives: list[float] = []
+        for other in self._canonical_entities():
+            if other.person_id in {source_id, target_id}:
+                continue
+            alternatives.append(
+                max(
+                    self._entity_score(source_query, other, source_channel),
+                    self._entity_score(target_query, other, target_channel),
+                )
+            )
+        second = max(alternatives, default=-1.0)
+        margin = similarity - second
+
+        if similarity < self.merge_threshold:
+            return False, None, similarity, margin, support, "below_merge_threshold"
+        if alternatives and margin < self.merge_margin:
+            return False, None, similarity, margin, support, "ambiguous_merge"
+        if support < MERGE_MIN_SUPPORTING_SAMPLES:
+            return False, None, similarity, margin, support, "insufficient_support"
+
+        # Prefer preserving a confirmed identity over a provisional one; then
+        # preserve the older identity.
+        if source_entity.state == "confirmed" and target_entity.state != "confirmed":
+            canonical, absorbed = source_id, target_id
+        elif target_entity.state == "confirmed" and source_entity.state != "confirmed":
+            canonical, absorbed = target_id, source_id
+        elif source_entity.created_at <= target_entity.created_at:
+            canonical, absorbed = source_id, target_id
+        else:
+            canonical, absorbed = target_id, source_id
+
+        canonical_id = self.merge_into(
+            canonical,
+            absorbed,
+            trackers,
+            now,
+            similarity,
+            margin,
+            support,
+            reason,
+        )
+        return True, canonical_id, similarity, margin, support, "merged"
+
+    def merge_into(
+        self,
+        canonical_id: int,
+        absorbed_id: int,
+        trackers: dict[int, LocalPersonTracker],
+        now: float,
+        similarity: float,
+        margin: float,
+        support: int,
+        reason: str,
+    ) -> int:
+        with self.lock:
+            canonical_id = self.resolve(canonical_id)
+            absorbed_id = self.resolve(absorbed_id)
+            if canonical_id == absorbed_id:
+                return canonical_id
+            canonical = self.entities[canonical_id]
+            absorbed = self.entities[absorbed_id]
+
+            canonical.trusted_prototypes.extend(absorbed.trusted_prototypes)
+            canonical.candidate_prototypes.extend(absorbed.candidate_prototypes)
+            canonical.active_tracks.update(absorbed.active_tracks)
+            canonical.channels.update(absorbed.channels)
+            canonical.aliases.add(absorbed_id)
+            canonical.aliases.update(absorbed.aliases)
+            canonical.last_seen_at = max(canonical.last_seen_at, absorbed.last_seen_at, now)
+            canonical.observations += absorbed.observations
+            if absorbed.behavior_flagged:
+                canonical.behavior_flagged = True
+                if (
+                    canonical.behavior_flagged_at < 0.0
+                    or (
+                        absorbed.behavior_flagged_at >= 0.0
+                        and absorbed.behavior_flagged_at
+                        < canonical.behavior_flagged_at
+                    )
+                ):
+                    canonical.behavior_flagged_at = absorbed.behavior_flagged_at
+                    canonical.behavior_reason = absorbed.behavior_reason
+                    canonical.behavior_score = absorbed.behavior_score
+                    canonical.behavior_source_channel = (
+                        absorbed.behavior_source_channel
+                    )
+                    canonical.behavior_source_zone = (
+                        absorbed.behavior_source_zone
+                    )
+                else:
+                    canonical.behavior_score = max(
+                        canonical.behavior_score,
+                        absorbed.behavior_score,
+                    )
+            if absorbed.state == "confirmed":
+                canonical.state = "confirmed"
+            canonical.provisional_until = max(
+                canonical.provisional_until,
+                absorbed.provisional_until,
+            )
+            self._promote_candidates(canonical)
+            self._trim_trusted_bank(canonical)
+
+            self.parent[absorbed_id] = canonical_id
+            del self.entities[absorbed_id]
+            self.total_merges += 1
+            self.merge_history.append(
+                MergeRecord(
+                    timestamp=now,
+                    canonical_person_id=canonical_id,
+                    absorbed_person_id=absorbed_id,
+                    similarity=similarity,
+                    margin=margin,
+                    support=support,
+                    reason=reason,
+                )
+            )
+
+            updated_cannot_links: set[frozenset[int]] = set()
+            for pair in self.cannot_link_pairs:
+                roots = {
+                    canonical_id if value == absorbed_id else self.resolve(value)
+                    for value in pair
+                }
+                if len(roots) == 2:
+                    updated_cannot_links.add(frozenset(roots))
+            self.cannot_link_pairs = updated_cannot_links
+
+            for tracker in trackers.values():
+                for track in tracker.tracks.values():
+                    if track.global_id is not None:
+                        track.global_id = self.resolve(track.global_id)
+            return canonical_id
+
+    def try_window_bank_merge(
+        self,
+        track: LocalPersonTrack,
+        channel: int,
+        trackers: dict[int, LocalPersonTracker],
+        now: float,
+    ) -> tuple[bool, Optional[int], Optional[int], float, float, int, str]:
+        if track.global_id is None:
+            return False, None, None, -1.0, 0.0, 0, "unassigned"
+        source_id = self.resolve(track.global_id)
+        source = self.entities.get(source_id)
+        if source is None:
+            return False, None, None, -1.0, 0.0, 0, "missing_source"
+        if now > source.provisional_until:
+            return False, source_id, None, -1.0, 0.0, 0, "window_expired"
+
+        source_samples = track.sample_embeddings(REID_MIN_BANK_QUALITY)
+        if len(source_samples) < MERGE_MIN_SUPPORTING_SAMPLES:
+            return False, source_id, None, -1.0, 0.0, len(source_samples), "insufficient_samples"
+
+        ranked: list[tuple[int, float]] = []
+        for target in self._canonical_entities():
+            if target.person_id == source_id:
+                continue
+            if self.are_cannot_linked(source_id, target.person_id):
+                continue
+            if self._merge_has_active_conflict(source_id, target.person_id, trackers):
+                continue
+            bank_score = self._symmetric_entity_similarity(source, target)
+            tracklet_scores = [
+                self._entity_score(sample, target, channel)
+                for sample in source_samples
+            ]
+            tracklet_score = topk_mean(tracklet_scores, k=3)
+            score = max(bank_score, tracklet_score)
+            if score > -1.0:
+                ranked.append((target.person_id, score))
+        ranked.sort(key=lambda item: item[1], reverse=True)
+        if not ranked:
+            return False, source_id, None, -1.0, 0.0, 0, "no_candidates"
+
+        target_id, best = ranked[0]
+        second = ranked[1][1] if len(ranked) > 1 else -1.0
+        margin = best - second
+        target = self.entities[target_id]
+        support = self._entity_support_count(
+            source_samples, target, channel, self.merge_threshold
+        )
+
+        if best < self.merge_threshold:
+            return False, source_id, target_id, best, margin, support, "below_merge_threshold"
+        if len(ranked) > 1 and margin < self.merge_margin:
+            return False, source_id, target_id, best, margin, support, "ambiguous_merge"
+        if support < MERGE_MIN_SUPPORTING_SAMPLES:
+            return False, source_id, target_id, best, margin, support, "insufficient_support"
+
+        # The older identity is preserved, which makes this suitable for the
+        # front-view/back-view duplicate-person correction window.
+        if target.created_at <= source.created_at:
+            canonical_id, absorbed_id = target_id, source_id
+        else:
+            canonical_id, absorbed_id = source_id, target_id
+        canonical_id = self.merge_into(
+            canonical_id,
+            absorbed_id,
+            trackers,
+            now,
+            best,
+            margin,
+            support,
+            "provisional_bank_window",
+        )
+        return True, canonical_id, absorbed_id, best, margin, support, "merged"
+
+    def try_provisional_merges(
+        self,
+        trackers: dict[int, LocalPersonTracker],
+        now: float,
+        event_logger: EventLogger,
+    ) -> None:
+        # Only active provisional identities are considered; this prevents an
+        # unconstrained all-history clustering pass from creating chain merges.
+        active_tracks: list[tuple[int, LocalPersonTrack]] = []
+        for channel, tracker in trackers.items():
+            for track in tracker.visible_tracks():
+                if track.confirmed and track.global_id is not None:
+                    active_tracks.append((channel, track))
+
+        seen_pairs: set[tuple[int, int]] = set()
+        for left_index in range(len(active_tracks)):
+            left_channel, left_track = active_tracks[left_index]
+            for right_index in range(left_index + 1, len(active_tracks)):
+                right_channel, right_track = active_tracks[right_index]
+                if left_channel == right_channel:
+                    continue
+                left_id = self.resolve(left_track.global_id)  # type: ignore[arg-type]
+                right_id = self.resolve(right_track.global_id)  # type: ignore[arg-type]
+                if left_id == right_id:
+                    continue
+                pair = tuple(sorted((left_id, right_id)))
+                if pair in seen_pairs:
+                    continue
+                seen_pairs.add(pair)
+                left_entity = self.entities[left_id]
+                right_entity = self.entities[right_id]
+                if (
+                    left_entity.state == "confirmed"
+                    and right_entity.state == "confirmed"
+                ):
+                    continue
+                if now > max(left_entity.provisional_until, right_entity.provisional_until):
+                    continue
+                merged, canonical_id, similarity, margin, support, reason = self.evaluate_merge(
+                    left_track,
+                    left_channel,
+                    right_track,
+                    right_channel,
+                    trackers,
+                    now,
+                    reason="provisional_window",
+                )
+                if merged and canonical_id is not None:
+                    event_logger.log(
+                        "PROVISIONAL_MERGE",
+                        canonical_id,
+                        right_channel,
+                        right_track.local_id,
+                        other_person_id=(right_id if canonical_id == left_id else left_id),
+                        other_channel=left_channel,
+                        other_local_id=left_track.local_id,
+                        best_similarity=similarity,
+                        margin=margin,
+                        quality=min(left_track.mean_quality, right_track.mean_quality),
+                        confidence=right_track.confidence,
+                        details=f"support={support}",
+                    )
+
+    def stats(self) -> dict[str, int]:
+        with self.lock:
+            entities = self._canonical_entities()
+            return {
+                "entities": len(entities),
+                "confirmed": sum(entity.state == "confirmed" for entity in entities),
+                "provisional": sum(entity.state == "provisional" for entity in entities),
+                "trusted": sum(len(entity.trusted_prototypes) for entity in entities),
+                "candidates": sum(len(entity.candidate_prototypes) for entity in entities),
+                "active": sum(bool(entity.channels) for entity in entities),
+                "recognized": self.total_recognized,
+                "merges": self.total_merges,
+                "deferred": self.total_deferred,
+                "promotions": self.total_candidate_promotions,
+                "cannot_links": len(self.cannot_link_pairs),
+                "track_cannot_links": len(self.track_cannot_links),
+                "detaches": self.total_assignment_detaches,
+                "conflict_passes": self.total_conflict_passes,
+                "replacements": self.total_identity_replacements,
+                "helmet_codes": sum(
+                    entity.helmet_code is not None for entity in entities
+                ),
+                "helmet_code_conflicts": self.total_helmet_code_conflicts,
+            }
+
+# =============================================================================
+# Cross-camera active matching and optional zone gating
+# =============================================================================
+
+
+class CrossCameraMatcher:
+    def __init__(
+        self,
+        minimum_bbox_overlap: float,
+        require_zone: bool,
+    ) -> None:
+        self.minimum_bbox_overlap = minimum_bbox_overlap
+        self.require_zone = require_zone
+        self.total_matches = 0
+        self.total_rejections = 0
+
+    def update_zone_occupancy(
+        self,
+        trackers: dict[int, LocalPersonTracker],
+        frame_sizes: dict[int, tuple[int, int]],
+        zone_config: HandoverZoneConfig,
+    ) -> None:
+        version, zones_by_channel, _, _ = zone_config.snapshot()
+        for channel, tracker in trackers.items():
+            size = frame_sizes.get(channel)
+            if size is None:
+                continue
+            width, height = size
+            zones = zones_by_channel.get(channel, tuple())
+            for track in tracker.visible_tracks():
+                if track.zone_config_version != version:
+                    track.inside_zone_names.clear()
+                    track.zone_config_version = version
+                track.inside_zone_names = {
+                    zone.name
+                    for zone in zones
+                    if bbox_zone_overlap_fraction(track.box, zone, width, height)
+                    >= self.minimum_bbox_overlap
+                }
+
+    @staticmethod
+    def _track_links_to(
+        channel: int,
+        track: LocalPersonTrack,
+        target_channel: int,
+        zone_config: HandoverZoneConfig,
+    ) -> bool:
+        for zone in zone_config.zones_for_channel(channel):
+            if zone.name not in track.inside_zone_names:
+                continue
+            if target_channel in zone_config.effective_links(zone):
+                return True
+        return False
+
+    def _zone_pair_allowed(
+        self,
+        left_channel: int,
+        left_track: LocalPersonTrack,
+        right_channel: int,
+        right_track: LocalPersonTrack,
+        zone_config: HandoverZoneConfig,
+    ) -> bool:
+        if not self.require_zone:
+            return True
+        return (
+            self._track_links_to(left_channel, left_track, right_channel, zone_config)
+            and self._track_links_to(right_channel, right_track, left_channel, zone_config)
+        )
+
+    def match(
+        self,
+        trackers: dict[int, LocalPersonTracker],
+        registry: PersonRegistry,
+        zone_config: HandoverZoneConfig,
+        now: float,
+        event_logger: EventLogger,
+    ) -> None:
+        active: list[tuple[int, LocalPersonTrack]] = []
+        for channel, tracker in trackers.items():
+            for track in tracker.visible_tracks():
+                if (
+                    track.confirmed
+                    and track.global_id is not None
+                    and track.query_embedding() is not None
+                ):
+                    active.append((channel, track))
+
+        ranked: dict[int, list[tuple[float, int]]] = {}
+        for first_index, (first_channel, first_track) in enumerate(active):
+            candidates: list[tuple[float, int]] = []
+            first_embedding = first_track.query_embedding()
+            if first_embedding is None:
+                continue
+            for second_index, (second_channel, second_track) in enumerate(active):
+                if first_index == second_index or first_channel == second_channel:
+                    continue
+                if not cameras_can_share_person(first_channel, second_channel):
+                    continue
+                if registry.resolve(first_track.global_id) == registry.resolve(second_track.global_id):  # type: ignore[arg-type]
+                    continue
+                if not self._zone_pair_allowed(
+                    first_channel,
+                    first_track,
+                    second_channel,
+                    second_track,
+                    zone_config,
+                ):
+                    continue
+                second_embedding = second_track.query_embedding()
+                if second_embedding is None:
+                    continue
+                candidates.append((cosine_similarity(first_embedding, second_embedding), second_index))
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            ranked[first_index] = candidates
+
+        accepted: list[tuple[float, int, int]] = []
+        seen: set[tuple[int, int]] = set()
+        for first_index, candidates in ranked.items():
+            if not candidates:
+                continue
+            best, second_index = candidates[0]
+            second_score = candidates[1][0] if len(candidates) > 1 else -1.0
+            if best < registry.merge_threshold:
+                continue
+            if len(candidates) > 1 and best - second_score < registry.merge_margin:
+                continue
+            reverse = ranked.get(second_index, [])
+            if not reverse or reverse[0][1] != first_index:
+                continue
+            reverse_best = reverse[0][0]
+            reverse_second = reverse[1][0] if len(reverse) > 1 else -1.0
+            if reverse_best < registry.merge_threshold:
+                continue
+            if len(reverse) > 1 and reverse_best - reverse_second < registry.merge_margin:
+                continue
+            pair = tuple(sorted((first_index, second_index)))
+            if pair in seen:
+                continue
+            seen.add(pair)
+            accepted.append((min(best, reverse_best), pair[0], pair[1]))
+
+        for _direct_similarity, left_index, right_index in sorted(accepted, reverse=True):
+            left_channel, left_track = active[left_index]
+            right_channel, right_track = active[right_index]
+            left_id = registry.resolve(left_track.global_id)  # type: ignore[arg-type]
+            right_id = registry.resolve(right_track.global_id)  # type: ignore[arg-type]
+            if left_id == right_id:
+                continue
+            merged, canonical_id, similarity, margin, support, reason = registry.evaluate_merge(
+                left_track,
+                left_channel,
+                right_track,
+                right_channel,
+                trackers,
+                now,
+                reason="active_cross_camera",
+            )
+            if not merged or canonical_id is None:
+                self.total_rejections += 1
+                continue
+            self.total_matches += 1
+            event_logger.log(
+                "HANDOVER_MATCH",
+                canonical_id,
+                right_channel,
+                right_track.local_id,
+                other_person_id=(right_id if canonical_id == left_id else left_id),
+                other_channel=left_channel,
+                other_local_id=left_track.local_id,
+                best_similarity=similarity,
+                margin=margin,
+                quality=min(left_track.mean_quality, right_track.mean_quality),
+                confidence=right_track.confidence,
+                details=f"support={support} zones_required={self.require_zone}",
+            )
+
+
+# =============================================================================
+# RTSP capture
+# =============================================================================
+
+
+def build_rtsp_url(
+    username: str,
+    password: str,
+    channel: int,
+    stream_type: str,
+) -> str:
+    encoded_username = quote(username, safe="")
+    encoded_password = quote(password, safe="")
+    return (
+        f"rtsp://{encoded_username}:{encoded_password}"
+        f"@{HOST}:{RTSP_PORT}/"
+        f"?chID={channel}&streamType={stream_type}&linkType=tcp"
+    )
+
+
+def open_stream(
+    username: str,
+    password: str,
+    channel: int,
+    stream_type: str,
+) -> cv2.VideoCapture:
+    url = build_rtsp_url(username, password, channel, stream_type)
+    parameters = [
+        cv2.CAP_PROP_OPEN_TIMEOUT_MSEC,
+        OPEN_TIMEOUT_MS,
+        cv2.CAP_PROP_READ_TIMEOUT_MSEC,
+        READ_TIMEOUT_MS,
+    ]
+    try:
+        capture = cv2.VideoCapture(url, cv2.CAP_FFMPEG, parameters)
+    except (TypeError, cv2.error):
+        capture = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+    capture.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+    return capture
+
+
+def capture_worker(
+    channel_state: ChannelState,
+    username: str,
+    password: str,
+    stream_type: str,
+    stop_event: threading.Event,
+) -> None:
+    channel = channel_state.channel
+    capture: Optional[cv2.VideoCapture] = None
+    try:
+        while not stop_event.is_set():
+            if capture is None or not capture.isOpened():
+                if capture is not None:
+                    capture.release()
+                channel_state.set_status(f"ch{channel}: connecting {stream_type}")
+                capture = open_stream(username, password, channel, stream_type)
+                if not capture.isOpened():
+                    channel_state.set_status(f"ch{channel}: unavailable")
+                    capture.release()
+                    capture = None
+                    stop_event.wait(RECONNECT_DELAY_SECONDS)
+                    continue
+                channel_state.set_status(f"ch{channel}: connected")
+
+            ok, frame = capture.read()
+            if not ok or frame is None:
+                channel_state.set_status(f"ch{channel}: read failed; reconnecting")
+                capture.release()
+                capture = None
+                stop_event.wait(RECONNECT_DELAY_SECONDS)
+                continue
+            channel_state.set_frame(frame)
+    finally:
+        if capture is not None:
+            capture.release()
+
+# =============================================================================
+# Detection, embedding extraction, inference, and rendering
+# =============================================================================
+
+
+def parse_pose_person_detections(
+    result: object,
+    new_track_confidence: float,
+) -> list[Detection]:
+    """Convert YOLO Pose person boxes into the existing ReID detections.
+
+    Ultralytics pose results contain both ``boxes`` and ``keypoints``.  The box
+    used here is the person box predicted by the pose model itself; it is not a
+    box returned by a separate object-detection model and it is deliberately
+    not reconstructed from the visible joints.  A keypoint envelope becomes
+    too tight whenever ankles, wrists, or other joints are occluded, which
+    would remove useful clothing/body pixels from the OSNet crop.
+    """
+    boxes = getattr(result, "boxes", None)
+    keypoints = getattr(result, "keypoints", None)
+    if boxes is None or keypoints is None or len(boxes) == 0:
+        return []
+
+    xyxy = boxes.xyxy.detach().cpu().numpy()
+    confidences = boxes.conf.detach().cpu().numpy()
+    classes = boxes.cls.detach().cpu().numpy().astype(int)
+
+    # A valid pose result should have one keypoint row per person box. Refuse a
+    # malformed/mismatched result rather than associating the wrong pose box
+    # with a local trajectory and subsequently contaminating ReID memory.
+    keypoint_xy = getattr(keypoints, "xy", None)
+    if keypoint_xy is None or int(keypoint_xy.shape[0]) != int(xyxy.shape[0]):
+        return []
+
+    keypoint_xy = keypoints.xy.detach().cpu().numpy()
+    keypoint_conf_tensor = getattr(keypoints, "conf", None)
+    if keypoint_conf_tensor is None:
+        keypoint_conf = np.ones(keypoint_xy.shape[:2], dtype=np.float32)
+    else:
+        keypoint_conf = keypoint_conf_tensor.detach().cpu().numpy()
+
+    detections: list[Detection] = []
+    for index, (raw_box, confidence, class_id) in enumerate(
+        zip(xyxy, confidences, classes)
+    ):
+        if int(class_id) != PERSON_CLASS_ID:
+            continue
+        box: Box = tuple(float(value) for value in raw_box)  # type: ignore
+        confidence_value = float(confidence)
+        detections.append(
+            Detection(
+                box=box,
+                confidence=confidence_value,
+                can_start_new_track=confidence_value >= new_track_confidence,
+                keypoints_xy=np.asarray(keypoint_xy[index], dtype=np.float32),
+                keypoints_conf=np.asarray(keypoint_conf[index], dtype=np.float32),
+            )
+        )
+    return suppress_duplicate_people(detections)
+
+
+def model_class_name(names: object, class_id: int) -> str:
+    if isinstance(names, dict):
+        return str(names.get(class_id, class_id))
+    if isinstance(names, (list, tuple)) and 0 <= class_id < len(names):
+        return str(names[class_id])
+    return str(class_id)
+
+
+def validate_symbol_model_classes(names: object) -> dict[int, tuple[str, int]]:
+    if isinstance(names, dict):
+        available = {int(class_id): str(name) for class_id, name in names.items()}
+    elif isinstance(names, (list, tuple)):
+        available = {class_id: str(name) for class_id, name in enumerate(names)}
+    else:
+        raise ValueError(f"Unsupported symbol-model names object: {type(names)!r}")
+
+    semantics: dict[int, tuple[str, int]] = {}
+    for class_id, class_name in sorted(available.items()):
+        parsed = parse_symbol_class(class_name)
+        if parsed is not None:
+            semantics[class_id] = parsed
+
+    expected = {(group, bit) for group in SYMBOL_GROUPS for bit in (0, 1)}
+    observed = set(semantics.values())
+    missing = sorted(expected - observed)
+    duplicated = sorted(
+        semantic
+        for semantic in observed
+        if sum(value == semantic for value in semantics.values()) > 1
+    )
+    if missing or duplicated or len(semantics) != len(available):
+        raise ValueError(
+            "Symbol model must expose exactly one plain and one dotted class for "
+            "square, triangle, and circle. "
+            f"available={available} parsed={semantics} "
+            f"missing={missing} duplicated={duplicated}"
+        )
+    return semantics
+
+
+def point_to_box_distance(point: Point, box: Box) -> float:
+    """Euclidean distance from a point to the nearest point of a bbox."""
+    x, y = point
+    x1, y1, x2, y2 = box
+    nearest_x = float(np.clip(x, x1, x2))
+    nearest_y = float(np.clip(y, y1, y2))
+    return math.hypot(x - nearest_x, y - nearest_y)
+
+
+def person_head_points_and_scale(detection: Detection) -> tuple[list[Point], float]:
+    """Return visible head landmarks and a torso-relative distance scale.
+
+    COCO head landmarks 0..4 are preferred. When none survive the pose
+    confidence gate, a conservative upper-bbox head anchor is used. The scale
+    is shoulder-centre to hip-centre distance when all four torso joints are
+    reliable, otherwise the full person bbox height as requested.
+    """
+    x1, y1, x2, y2 = detection.box
+    person_height = max(1.0, y2 - y1)
+    fallback_head = (0.5 * (x1 + x2), y1 + 0.10 * person_height)
+
+    xy = detection.keypoints_xy
+    confidence = detection.keypoints_conf
+    if xy is None or confidence is None:
+        return [fallback_head], person_height
+
+    xy_array = np.asarray(xy, dtype=np.float32)
+    confidence_array = np.asarray(confidence, dtype=np.float32).reshape(-1)
+    if xy_array.ndim != 2 or xy_array.shape[0] < 17 or xy_array.shape[1] < 2:
+        return [fallback_head], person_height
+
+    def valid(index: int) -> bool:
+        if index >= len(confidence_array):
+            return False
+        if float(confidence_array[index]) < POSE_KEYPOINT_THRESHOLD:
+            return False
+        px = float(xy_array[index, 0])
+        py = float(xy_array[index, 1])
+        return math.isfinite(px) and math.isfinite(py)
+
+    head_points: list[Point] = [
+        (float(xy_array[index, 0]), float(xy_array[index, 1]))
+        for index in range(5)
+        if valid(index)
+    ]
+    if not head_points:
+        head_points = [fallback_head]
+
+    torso_scale = person_height
+    if all(valid(index) for index in (5, 6, 11, 12)):
+        shoulder_center = (
+            0.5 * (float(xy_array[5, 0]) + float(xy_array[6, 0])),
+            0.5 * (float(xy_array[5, 1]) + float(xy_array[6, 1])),
+        )
+        hip_center = (
+            0.5 * (float(xy_array[11, 0]) + float(xy_array[12, 0])),
+            0.5 * (float(xy_array[11, 1]) + float(xy_array[12, 1])),
+        )
+        measured_torso = euclidean_distance(shoulder_center, hip_center)
+        if measured_torso >= 4.0:
+            torso_scale = measured_torso
+
+    return head_points, max(1.0, torso_scale)
+
+
+def helmet_head_distance_ratio(
+    detection: Detection,
+    helmet: HelmetDetection,
+) -> float:
+    """Minimum head-landmark-to-helmet distance normalized by body scale."""
+    head_points, scale = person_head_points_and_scale(detection)
+    distance = min(point_to_box_distance(point, helmet.box) for point in head_points)
+    return distance / scale
+
+
+def deduplicate_helmet_candidates(
+    candidates: list[HelmetDetection],
+) -> list[HelmetDetection]:
+    """Collapse the same full-frame helmet found in overlapping person crops."""
+    retained: list[HelmetDetection] = []
+    for candidate in sorted(candidates, key=lambda item: item.confidence, reverse=True):
+        duplicate = any(
+            box_iou(candidate.box, existing.box) >= HELMET_ASSOCIATION_DUPLICATE_IOU
+            or smaller_box_containment(candidate.box, existing.box)
+            >= HELMET_ASSOCIATION_DUPLICATE_CONTAINMENT
+            for existing in retained
+        )
+        if not duplicate:
+            retained.append(candidate)
+    return retained
+
+
+def associate_single_helmet_per_person(
+    people: list[Detection],
+    candidates: list[HelmetDetection],
+    max_distance_ratio: Optional[float] = None,
+) -> int:
+    """Assign helmets one-to-one by nearest valid head-relative distance.
+
+    Explicit bare-head/no-helmet detections are discarded. A candidate outside
+    ``max_distance_ratio`` is not attached to any person, which also guarantees
+    that no symbol-model crop is built for it later.
+    """
+    for person in people:
+        person.helmet_detections = []
+
+    if max_distance_ratio is None:
+        max_distance_ratio = HELMET_HEAD_MAX_DISTANCE_RATIO
+
+    helmets = deduplicate_helmet_candidates(
+        [candidate for candidate in candidates if helmet_can_contain_symbols(candidate)]
+    )
+    if not people or not helmets:
+        return 0
+
+    distances = np.full((len(people), len(helmets)), np.inf, dtype=np.float32)
+    valid = np.zeros_like(distances, dtype=bool)
+    for person_index, person in enumerate(people):
+        for helmet_index, helmet in enumerate(helmets):
+            ratio = helmet_head_distance_ratio(person, helmet)
+            if ratio <= max_distance_ratio:
+                distances[person_index, helmet_index] = ratio
+                valid[person_index, helmet_index] = True
+
+    assignments: list[tuple[int, int]] = []
+    if linear_sum_assignment is not None and np.any(valid):
+        # Confidence only breaks nearly equal geometric matches; head proximity
+        # remains the dominant criterion.
+        confidence_bonus = np.asarray(
+            [helmet.confidence for helmet in helmets], dtype=np.float32
+        )[None, :] * 1e-4
+        costs = np.where(valid, distances - confidence_bonus, 1e6)
+        rows, columns = linear_sum_assignment(costs)
+        assignments = [
+            (int(row), int(column))
+            for row, column in zip(rows, columns)
+            if valid[row, column]
+        ]
+    else:
+        greedy_pairs = [
+            (
+                float(distances[person_index, helmet_index]),
+                -float(helmets[helmet_index].confidence),
+                person_index,
+                helmet_index,
+            )
+            for person_index in range(len(people))
+            for helmet_index in range(len(helmets))
+            if valid[person_index, helmet_index]
+        ]
+        used_people: set[int] = set()
+        used_helmets: set[int] = set()
+        for _distance, _negative_confidence, person_index, helmet_index in sorted(
+            greedy_pairs
+        ):
+            if person_index in used_people or helmet_index in used_helmets:
+                continue
+            used_people.add(person_index)
+            used_helmets.add(helmet_index)
+            assignments.append((person_index, helmet_index))
+
+    for person_index, helmet_index in assignments:
+        people[person_index].helmet_detections = [helmets[helmet_index]]
+    return len(assignments)
+
+
+def apply_helmet_detector_to_pose_crops(
+    helmet_detector: YOLO,
+    channels: tuple[int, ...],
+    packets: tuple[FramePacket, ...],
+    detections_by_channel: dict[int, list[Detection]],
+    predict_arguments: dict[str, object],
+) -> int:
+    """Run helmet inference, then perform channel-wide one-to-one association."""
+    crops: list[np.ndarray] = []
+    references: list[tuple[int, int, int, int, int]] = []
+
+    for channel in channels:
+        for detection in detections_by_channel.get(channel, []):
+            detection.helmet_detections = []
+
+    for channel, packet in zip(channels, packets):
+        frame = packet.image
+        frame_height, frame_width = frame.shape[:2]
+        for detection in detections_by_channel.get(channel, []):
+            x1, y1, x2, y2 = clip_box(
+                detection.box, frame_width, frame_height
+            )
+            if x2 <= x1 or y2 <= y1:
+                continue
+            crop = frame[y1:y2, x1:x2]
+            if crop.size == 0:
+                continue
+            crops.append(np.ascontiguousarray(crop))
+            references.append((channel, x1, y1, x2, y2))
+
+    if not crops:
+        return 0
+
+    raw_results = helmet_detector.predict(source=crops, **predict_arguments)
+    candidates_by_channel: dict[int, list[HelmetDetection]] = {
+        channel: [] for channel in channels
+    }
+    names = getattr(helmet_detector, "names", {})
+    for result, (channel, offset_x, offset_y, crop_x2, crop_y2) in zip(
+        raw_results, references
+    ):
+        boxes = getattr(result, "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            continue
+        xyxy = boxes.xyxy.detach().cpu().numpy()
+        confidences = boxes.conf.detach().cpu().numpy()
+        classes = boxes.cls.detach().cpu().numpy().astype(int)
+        for raw_box, confidence, class_id in zip(xyxy, confidences, classes):
+            hx1 = float(np.clip(raw_box[0] + offset_x, offset_x, crop_x2))
+            hy1 = float(np.clip(raw_box[1] + offset_y, offset_y, crop_y2))
+            hx2 = float(np.clip(raw_box[2] + offset_x, offset_x, crop_x2))
+            hy2 = float(np.clip(raw_box[3] + offset_y, offset_y, crop_y2))
+            if hx2 <= hx1 or hy2 <= hy1:
+                continue
+            candidates_by_channel[channel].append(
+                HelmetDetection(
+                    box=(hx1, hy1, hx2, hy2),
+                    confidence=float(confidence),
+                    class_id=int(class_id),
+                    class_name=model_class_name(names, int(class_id)),
+                )
+            )
+
+    total_assigned = 0
+    for channel in channels:
+        total_assigned += associate_single_helmet_per_person(
+            detections_by_channel.get(channel, []),
+            candidates_by_channel.get(channel, []),
+        )
+    return total_assigned
+
+
+def helmet_can_contain_symbols(observation: HelmetDetection) -> bool:
+    """Reject explicit bare-head/no-helmet classes but accept unknown hat labels."""
+    name = observation.class_name.strip().lower().replace("-", "_").replace(" ", "_")
+    if any(token in name for token in ("no_hat", "nohelmet", "no_helmet", "without", "bare")):
+        return False
+    if name in {"head", "face", "person"}:
+        return False
+    return True
+
+
+def build_symbol_model_input(
+    frame: np.ndarray,
+    helmet_box: Box,
+    preprocessing: str,
+    clahe: Optional[cv2.CLAHE],
+) -> Optional[tuple[np.ndarray, tuple[int, int, int, int, float, int, int]]]:
+    """Create a padded 640x640 hat input and retain its inverse geometry.
+
+    The returned transform contains:
+      crop_origin_x, crop_origin_y, crop_width, crop_height,
+      resize_scale, letterbox_x, letterbox_y
+    """
+    frame_height, frame_width = frame.shape[:2]
+    hx1, hy1, hx2, hy2 = helmet_box
+    helmet_width = max(1.0, hx2 - hx1)
+    helmet_height = max(1.0, hy2 - hy1)
+    pad_x = SYMBOL_HAT_PADDING_FRACTION * helmet_width
+    pad_y = SYMBOL_HAT_PADDING_FRACTION * helmet_height
+
+    crop_origin_x = int(math.floor(hx1 - pad_x))
+    crop_origin_y = int(math.floor(hy1 - pad_y))
+    crop_end_x = int(math.ceil(hx2 + pad_x))
+    crop_end_y = int(math.ceil(hy2 + pad_y))
+    crop_width = max(1, crop_end_x - crop_origin_x)
+    crop_height = max(1, crop_end_y - crop_origin_y)
+
+    # Preserve the intended crop even when it extends beyond the source frame.
+    padded_crop = np.zeros((crop_height, crop_width, 3), dtype=np.uint8)
+    source_x1 = max(0, crop_origin_x)
+    source_y1 = max(0, crop_origin_y)
+    source_x2 = min(frame_width, crop_end_x)
+    source_y2 = min(frame_height, crop_end_y)
+    if source_x2 <= source_x1 or source_y2 <= source_y1:
+        return None
+    destination_x1 = source_x1 - crop_origin_x
+    destination_y1 = source_y1 - crop_origin_y
+    destination_x2 = destination_x1 + (source_x2 - source_x1)
+    destination_y2 = destination_y1 + (source_y2 - source_y1)
+    padded_crop[destination_y1:destination_y2, destination_x1:destination_x2] = (
+        frame[source_y1:source_y2, source_x1:source_x2]
+    )
+
+    target = SYMBOL_IMAGE_SIZE
+    resize_scale = min(target / crop_width, target / crop_height)
+    resized_width = max(1, int(round(crop_width * resize_scale)))
+    resized_height = max(1, int(round(crop_height * resize_scale)))
+    interpolation = (
+        cv2.INTER_AREA
+        if resize_scale < 1.0
+        else cv2.INTER_LINEAR
+    )
+    resized = cv2.resize(
+        padded_crop,
+        (resized_width, resized_height),
+        interpolation=interpolation,
+    )
+    letterbox_x = (target - resized_width) // 2
+    letterbox_y = (target - resized_height) // 2
+    model_input = np.zeros((target, target, 3), dtype=np.uint8)
+    model_input[
+        letterbox_y:letterbox_y + resized_height,
+        letterbox_x:letterbox_x + resized_width,
+    ] = resized
+
+    if preprocessing == "clahe":
+        if clahe is None:
+            raise RuntimeError("CLAHE preprocessing requested but no CLAHE object exists")
+        gray = cv2.cvtColor(model_input, cv2.COLOR_BGR2GRAY)
+        gray = clahe.apply(gray)
+        model_input = cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+    elif preprocessing != "none":
+        raise ValueError(f"Unsupported symbol preprocessing: {preprocessing}")
+
+    transform = (
+        crop_origin_x,
+        crop_origin_y,
+        crop_width,
+        crop_height,
+        resize_scale,
+        letterbox_x,
+        letterbox_y,
+    )
+    return np.ascontiguousarray(model_input), transform
+
+
+def apply_symbol_detector_to_helmet_crops(
+    symbol_detector: YOLO,
+    channels: tuple[int, ...],
+    packets: tuple[FramePacket, ...],
+    detections_by_channel: dict[int, list[Detection]],
+    predict_arguments: dict[str, object],
+    preprocessing: str,
+    clahe: Optional[cv2.CLAHE],
+) -> int:
+    """Run the symbol detector on helmet crops and store full-frame boxes."""
+    crops: list[np.ndarray] = []
+    references: list[
+        tuple[HelmetDetection, tuple[int, int, int, int, float, int, int], int, int]
+    ] = []
+
+    for channel, packet in zip(channels, packets):
+        frame = packet.image
+        frame_height, frame_width = frame.shape[:2]
+        for person_detection in detections_by_channel.get(channel, []):
+            for helmet in person_detection.helmet_detections:
+                helmet.symbol_detections = []
+                if not helmet_can_contain_symbols(helmet):
+                    continue
+                prepared = build_symbol_model_input(
+                    frame,
+                    helmet.box,
+                    preprocessing,
+                    clahe,
+                )
+                if prepared is None:
+                    continue
+                model_input, transform = prepared
+                crops.append(model_input)
+                references.append((helmet, transform, frame_width, frame_height))
+
+    if not crops:
+        return 0
+
+    raw_results = symbol_detector.predict(source=crops, **predict_arguments)
+    names = getattr(symbol_detector, "names", {})
+    total = 0
+    for result, (helmet, transform, frame_width, frame_height) in zip(
+        raw_results, references
+    ):
+        boxes = getattr(result, "boxes", None)
+        if boxes is None or len(boxes) == 0:
+            continue
+
+        (
+            crop_origin_x,
+            crop_origin_y,
+            crop_width,
+            crop_height,
+            resize_scale,
+            letterbox_x,
+            letterbox_y,
+        ) = transform
+        xyxy = boxes.xyxy.detach().cpu().numpy()
+        confidences = boxes.conf.detach().cpu().numpy()
+        classes = boxes.cls.detach().cpu().numpy().astype(int)
+        observations: list[SymbolDetection] = []
+        for raw_box, confidence, class_id in zip(xyxy, confidences, classes):
+            # Undo the explicit 640x640 letterbox before restoring full-frame coordinates.
+            local_x1 = float(np.clip((raw_box[0] - letterbox_x) / resize_scale, 0, crop_width))
+            local_y1 = float(np.clip((raw_box[1] - letterbox_y) / resize_scale, 0, crop_height))
+            local_x2 = float(np.clip((raw_box[2] - letterbox_x) / resize_scale, 0, crop_width))
+            local_y2 = float(np.clip((raw_box[3] - letterbox_y) / resize_scale, 0, crop_height))
+            sx1 = float(np.clip(crop_origin_x + local_x1, 0, max(0, frame_width - 1)))
+            sy1 = float(np.clip(crop_origin_y + local_y1, 0, max(0, frame_height - 1)))
+            sx2 = float(np.clip(crop_origin_x + local_x2, 1, max(1, frame_width)))
+            sy2 = float(np.clip(crop_origin_y + local_y2, 1, max(1, frame_height)))
+            if sx2 <= sx1 or sy2 <= sy1:
+                continue
+            observations.append(
+                SymbolDetection(
+                    box=(sx1, sy1, sx2, sy2),
+                    confidence=float(confidence),
+                    class_id=int(class_id),
+                    class_name=model_class_name(names, int(class_id)),
+                )
+            )
+        helmet.symbol_detections = observations
+        total += len(observations)
+    return total
+
+
+def detection_needs_reid_refresh(
+    detection: Detection,
+    tracker: LocalPersonTracker,
+    frame_width: int,
+    frame_height: int,
+    now: float,
+    refresh_seconds: float,
+) -> bool:
+    """Return False only for an easy, recently embedded geometry match.
+
+    New, ambiguous, missed, or fast-moving detections still receive an OSNet
+    embedding. This saves ReID work on stable trajectories without weakening
+    recovery where appearance evidence is actually useful.
+    """
+    for track in tracker.tracks.values():
+        if track.sample_count == 0:
+            continue
+        if now - track.last_sample_at >= refresh_seconds:
+            continue
+        predicted = tracker._predicted_box(track, now)
+        iou = box_iou(predicted, detection.box)
+        center_distance = normalized_center_distance(
+            predicted, detection.box, frame_width, frame_height
+        )
+        if iou >= REID_REUSE_MIN_IOU:
+            return False
+        if track.misses == 0 and center_distance <= REID_REUSE_MAX_CENTER_DISTANCE:
+            return False
+    return True
+
+
+def assign_batch_reid_embeddings(
+    packets_by_channel: dict[int, FramePacket],
+    detections_by_channel: dict[int, list[Detection]],
+    trackers: dict[int, LocalPersonTracker],
+    embedder: TorchreidEmbedder,
+    now: float,
+    refresh_seconds: float,
+) -> tuple[int, int]:
+    crops: list[np.ndarray] = []
+    references: list[tuple[int, int]] = []
+    reused_count = 0
+
+    for channel, detections in detections_by_channel.items():
+        frame = packets_by_channel[channel].image
+        frame_height, frame_width = frame.shape[:2]
+        all_boxes = [detection.box for detection in detections]
+        tracker = trackers[channel]
+        for index, detection in enumerate(detections):
+            detection.quality = detection_quality(frame, detection, all_boxes)
+            if detection.quality < REID_MIN_EXTRACTION_QUALITY:
+                continue
+            if not detection_needs_reid_refresh(
+                detection,
+                tracker,
+                frame_width,
+                frame_height,
+                now,
+                refresh_seconds,
+            ):
+                reused_count += 1
+                continue
+            crop = extract_reid_crop(frame, detection.box)
+            if crop is None:
+                continue
+            crops.append(crop)
+            references.append((channel, index))
+
+    embeddings = embedder.extract(crops)
+    for (channel, index), embedding in zip(references, embeddings):
+        detections_by_channel[channel][index].embedding = embedding
+    return len(embeddings), reused_count
+
+
+def person_color(person_id: Optional[int]) -> tuple[int, int, int]:
+    if person_id is None:
+        return (0, 200, 255)
+    return (
+        60 + (person_id * 53) % 196,
+        60 + (person_id * 97) % 196,
+        60 + (person_id * 149) % 196,
+    )
+
+
+def draw_handover_zones(
+    frame: np.ndarray,
+    channel: int,
+    zone_config: HandoverZoneConfig,
+) -> None:
+    frame_height, frame_width = frame.shape[:2]
+    for zone in zone_config.zones_for_channel(channel):
+        valid_links = set(zone_config.effective_links(zone))
+        missing_links = set(zone.links) - valid_links
+        if missing_links and valid_links:
+            color = (0, 165, 255)
+        elif missing_links:
+            color = (0, 0, 255)
+        else:
+            color = (0, 220, 120)
+        polygon = zone_polygon_pixels(zone, frame_width, frame_height).astype(np.int32)
+        cv2.polylines(frame, [polygon], True, color, 2, cv2.LINE_AA)
+        anchor = tuple(int(value) for value in polygon[0])
+        links = ",".join(str(value) for value in zone.links) or "none"
+        cv2.putText(
+            frame,
+            f"{zone.name}->[{links}]{' !' if missing_links else ''}",
+            (anchor[0] + 4, max(18, anchor[1] + 18)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+
+
+def draw_source_zones(
+    frame: np.ndarray,
+    channel: int,
+    source_zone_config: SourceZoneConfig,
+) -> None:
+    """Source zones are always rendered, independently of UI_DEBUG_MODE."""
+    frame_height, frame_width = frame.shape[:2]
+    for zone in source_zone_config.zones_for_channel(channel):
+        polygon = zone_polygon_pixels(
+            zone, frame_width, frame_height
+        ).astype(np.int32)
+        color = (255, 80, 255)
+        cv2.polylines(frame, [polygon], True, color, 3, cv2.LINE_AA)
+        anchor = tuple(int(value) for value in polygon[0])
+        cv2.putText(
+            frame,
+            f"SOURCE:{zone.name}",
+            (anchor[0] + 4, max(18, anchor[1] + 18)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.50,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+
+
+def draw_inferred_pose_points(
+    frame: np.ndarray,
+    track: LocalPersonTrack,
+) -> None:
+    if not UI_DEBUG_MODE or track.derived_pose is None:
+        return
+    point_colors = {
+        "left_palm": (0, 255, 255),
+        "right_palm": (0, 255, 255),
+        "left_pocket": (255, 180, 0),
+        "right_pocket": (255, 180, 0),
+        "waistband": (255, 180, 0),
+        "left_chest": (200, 100, 255),
+        "right_chest": (200, 100, 255),
+        "collar": (200, 100, 255),
+        "left_armpit": (160, 160, 255),
+        "right_armpit": (160, 160, 255),
+        "left_boot": (100, 255, 180),
+        "right_boot": (100, 255, 180),
+    }
+    for name, color in point_colors.items():
+        point = track.derived_pose.get(name)
+        if point is None:
+            continue
+        pixel = (int(round(point[0])), int(round(point[1])))
+        cv2.circle(frame, pixel, 5, color, -1, cv2.LINE_AA)
+        cv2.putText(
+            frame,
+            name,
+            (pixel[0] + 6, pixel[1] - 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.34,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+
+def _valid_keypoint(
+    xy: np.ndarray,
+    confidence: np.ndarray,
+    index: int,
+    threshold: float,
+    frame_width: int,
+    frame_height: int,
+) -> bool:
+    if index >= len(xy) or index >= len(confidence):
+        return False
+    if float(confidence[index]) < threshold:
+        return False
+    x, y = float(xy[index, 0]), float(xy[index, 1])
+    return (
+        math.isfinite(x)
+        and math.isfinite(y)
+        and 0.0 <= x < frame_width
+        and 0.0 <= y < frame_height
+    )
+
+
+def draw_track_pose_skeleton(
+    frame: np.ndarray,
+    track: LocalPersonTrack,
+    keypoint_threshold: float = POSE_KEYPOINT_THRESHOLD,
+    color: tuple[int, int, int] = (0, 220, 255),
+) -> None:
+    if track.keypoints_xy is None or track.keypoints_conf is None:
+        return
+    xy = track.keypoints_xy
+    confidence = track.keypoints_conf
+    frame_height, frame_width = frame.shape[:2]
+
+    for start_index, end_index in COCO_SKELETON:
+        if not _valid_keypoint(
+            xy, confidence, start_index, keypoint_threshold, frame_width, frame_height
+        ):
+            continue
+        if not _valid_keypoint(
+            xy, confidence, end_index, keypoint_threshold, frame_width, frame_height
+        ):
+            continue
+        start = (
+            int(round(float(xy[start_index, 0]))),
+            int(round(float(xy[start_index, 1]))),
+        )
+        end = (
+            int(round(float(xy[end_index, 0]))),
+            int(round(float(xy[end_index, 1]))),
+        )
+        cv2.line(frame, start, end, color, 3 if color == (0, 0, 255) else 2, cv2.LINE_AA)
+
+    for keypoint_index in range(min(len(xy), len(confidence))):
+        if not _valid_keypoint(
+            xy,
+            confidence,
+            keypoint_index,
+            keypoint_threshold,
+            frame_width,
+            frame_height,
+        ):
+            continue
+        point = (
+            int(round(float(xy[keypoint_index, 0]))),
+            int(round(float(xy[keypoint_index, 1]))),
+        )
+        cv2.circle(frame, point, 3, color if color == (0, 0, 255) else (0, 255, 0), -1, cv2.LINE_AA)
+        if DRAW_POSE_KEYPOINT_INDEXES:
+            label_pos = (point[0] + 4, point[1] - 4)
+            cv2.putText(
+                frame,
+                str(keypoint_index),
+                label_pos,
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.40,
+                (255, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+
+
+def helmet_detection_color(observation: HelmetDetection) -> tuple[int, int, int]:
+    name = observation.class_name.strip().lower().replace("-", "_")
+    if any(token in name for token in ("no_hat", "nohelmet", "without", "bare")):
+        return (0, 0, 255)
+    if "hat" in name or "helmet" in name:
+        return (0, 220, 0)
+    if "head" in name:
+        return (0, 165, 255)
+    return (
+        70 + (observation.class_id * 67) % 186,
+        70 + (observation.class_id * 109) % 186,
+        70 + (observation.class_id * 151) % 186,
+    )
+
+
+def symbol_detection_color(observation: SymbolDetection) -> tuple[int, int, int]:
+    return (
+        80 + (observation.class_id * 83) % 176,
+        80 + (observation.class_id * 127) % 176,
+        80 + (observation.class_id * 173) % 176,
+    )
+
+
+def draw_track_helmet_detections(
+    frame: np.ndarray,
+    track: LocalPersonTrack,
+) -> None:
+    if not HELMET_REID:
+        return
+    for observation in track.helmet_detections:
+        x1, y1, x2, y2 = (int(round(value)) for value in observation.box)
+        color = helmet_detection_color(observation)
+        cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+        cv2.putText(
+            frame,
+            f"{observation.class_name} {observation.confidence:.2f}",
+            (x1, max(16, y1 - 5)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            color,
+            2,
+            cv2.LINE_AA,
+        )
+        for symbol in observation.symbol_detections:
+            sx1, sy1, sx2, sy2 = (
+                int(round(value)) for value in symbol.box
+            )
+            symbol_color = symbol_detection_color(symbol)
+            cv2.rectangle(
+                frame,
+                (sx1, sy1),
+                (sx2, sy2),
+                symbol_color,
+                2,
+            )
+            cv2.putText(
+                frame,
+                symbol.class_name,
+                (sx1, max(16, sy1 - 4)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.43,
+                symbol_color,
+                2,
+                cv2.LINE_AA,
+            )
+
+
+def draw_channel_result(
+    frame: np.ndarray,
+    channel: int,
+    tracker: LocalPersonTracker,
+    registry: PersonRegistry,
+    zone_config: HandoverZoneConfig,
+    inference_ms: float,
+    source_zone_config: Optional[SourceZoneConfig] = None,
+) -> np.ndarray:
+    display = frame.copy()
+    draw_handover_zones(display, channel, zone_config)
+    if source_zone_config is not None:
+        draw_source_zones(display, channel, source_zone_config)
+
+    for track in tracker.visible_tracks():
+        x1, y1, x2, y2 = (int(round(value)) for value in track.box)
+        person_id = (
+            None
+            if track.global_id is None
+            else registry.resolve(track.global_id)
+        )
+        flagged = track_is_behavior_flagged(track, registry)
+        if flagged:
+            color = (0, 0, 255)
+        elif HELMET_REID and track.helmet_code_conflict:
+            color = (0, 165, 255)
+        else:
+            color = person_color(person_id)
+
+        if DRAW_POSE_SKELETON:
+            draw_track_pose_skeleton(display, track, color=color)
+        draw_inferred_pose_points(display, track)
+        draw_track_helmet_detections(display, track)
+
+        cv2.rectangle(
+            display,
+            (x1, y1),
+            (x2, y2),
+            color,
+            3 if flagged else (2 if track.confirmed else 1),
+        )
+
+        if HELMET_REID:
+            if track.helmet_code is None:
+                person_text = f"B?/P?/L{track.local_id}"
+            elif person_id is None:
+                conflict_suffix = "!" if track.helmet_code_conflict else "?"
+                person_text = (
+                    f"B{track.helmet_code}{conflict_suffix}/P?/L{track.local_id}"
+                )
+            else:
+                person_text = (
+                    f"B{track.helmet_code}/P{person_id}/L{track.local_id}"
+                )
+        elif person_id is None:
+            person_text = f"P?/L{track.local_id}"
+        else:
+            person_text = f"P{person_id}"
+
+        if UI_DEBUG_MODE:
+            if person_id is None:
+                entity_state = track.assignment_state
+            else:
+                entity = registry.entities.get(person_id)
+                entity_state = "?" if entity is None else entity.state
+            quarantine_text = (
+                " Q" if perf_counter() < track.identity_quarantine_until else ""
+            )
+            commit_text = " C" if track.assignment_committed else ""
+            if HELMET_REID:
+                label = (
+                    f"{person_text} {entity_state} h={track.hits} "
+                    f"code_conf={track.helmet_code_confidence:.2f}"
+                    f"{commit_text}"
+                )
+                score_text = symbol_evidence_debug_text(track)
+            else:
+                label = (
+                    f"{person_text} {entity_state} h={track.hits} "
+                    f"n={track.sample_count} q={track.mean_quality:.2f}"
+                    f"{commit_text}{quarantine_text}"
+                )
+                score_text = (
+                    f"best={track.assignment_best:.2f} "
+                    f"second={track.assignment_second:.2f} "
+                    f"margin={track.assignment_margin:.2f}"
+                )
+            zones = ",".join(sorted(track.inside_zone_names))
+            if zones:
+                score_text += f" Z:{zones}"
+            if track.derived_pose is not None:
+                score_text += (
+                    f" yaw={track.derived_pose.yaw_proxy}"
+                    f" scan={now_or_never(track.last_head_scan_at):.1f}"
+                )
+            cv2.putText(
+                display,
+                label,
+                (x1, max(26, y1 - 30)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.58,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                display,
+                score_text,
+                (x1, max(18, y1 - 8)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                color,
+                1,
+                cv2.LINE_AA,
+            )
+        else:
+            cv2.putText(
+                display,
+                person_text,
+                (x1, max(18, y1 - 7)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.65,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+
+    confirmed_visible = sum(
+        track.confirmed for track in tracker.visible_tracks()
+    )
+    code_assigned_visible = sum(
+        track.global_id is not None and track.helmet_code is not None
+        for track in tracker.visible_tracks()
+    )
+    cv2.rectangle(display, (0, 0), (display.shape[1], 36), (0, 0, 0), -1)
+    cv2.putText(
+        display,
+        (
+            f"CH {channel} | local {confirmed_visible} | code-ID {code_assigned_visible} | "
+            f"pose+helmet{' +symbol' if SYMBOL_MODEL_ACTIVE else ''} "
+            f"{inference_ms:.1f} ms"
+            if HELMET_REID
+            else f"CH {channel} | confirmed {confirmed_visible} | batch {inference_ms:.1f} ms"
+        ),
+        (10, 25),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.62,
+        (0, 255, 255),
+        2,
+        cv2.LINE_AA,
+    )
+    return display
+
+
+def now_or_never(timestamp: float) -> float:
+    if timestamp < 0.0:
+        return -1.0
+    return max(0.0, perf_counter() - timestamp)
+
+
+def _legacy_serial_inference_worker(
+    channel_states: dict[int, ChannelState],
+    stop_event: threading.Event,
+    detector: YOLO,
+    embedder: TorchreidEmbedder,
+    trackers: dict[int, LocalPersonTracker],
+    registry: PersonRegistry,
+    cross_matcher: CrossCameraMatcher,
+    zone_config: HandoverZoneConfig,
+    event_logger: EventLogger,
+    image_size: int,
+    new_track_confidence: float,
+    detector_low_confidence: float,
+    detector_batch_size: int,
+    batch_gather_seconds: float,
+    reid_refresh_seconds: float,
+) -> None:
+    round_robin_cursor = 0
+    predict_arguments = {
+        "conf": detector_low_confidence,
+        "imgsz": image_size,
+        "device": DEVICE,
+        "half": USE_HALF,
+        "max_det": MAX_DETECTIONS_PER_CAMERA,
+        "classes": [PERSON_CLASS_ID],
+        "verbose": False,
+    }
+
+    while not stop_event.is_set():
+        batch_channels: list[int] = []
+        batch_packets: list[FramePacket] = []
+        gather_deadline = perf_counter() + batch_gather_seconds
+
+        # Fair round-robin scheduling: take at most one queued frame from each
+        # channel per detector call, then rotate the starting channel. This
+        # avoids ten-camera mega-batches delaying every view and prevents a busy
+        # channel from starving the others.
+        while len(batch_packets) < detector_batch_size:
+            added = False
+            ordered_channels = (
+                CHANNELS[round_robin_cursor:] + CHANNELS[:round_robin_cursor]
+            )
+            selected_last_index: Optional[int] = None
+            for channel in ordered_channels:
+                if channel in batch_channels:
+                    continue
+                packet = channel_states[channel].get_next_frame()
+                if packet is None:
+                    continue
+                batch_channels.append(channel)
+                batch_packets.append(packet)
+                selected_last_index = CHANNELS.index(channel)
+                added = True
+                if len(batch_packets) >= detector_batch_size:
+                    break
+
+            if selected_last_index is not None:
+                round_robin_cursor = (selected_last_index + 1) % len(CHANNELS)
+            if len(batch_packets) >= detector_batch_size:
+                break
+            if perf_counter() >= gather_deadline:
+                break
+            if not added:
+                stop_event.wait(0.0005)
+
+        if not batch_packets:
+            stop_event.wait(0.001)
+            continue
+
+        inference_start = perf_counter()
+        images = [packet.image for packet in batch_packets]
+        try:
+            with torch.inference_mode():
+                results = detector.predict(source=images, **predict_arguments)
+        except Exception as error:
+            print(f"[DETECTOR ERROR] {error}")
+            stop_event.wait(0.05)
+            continue
+
+        packets_by_channel = {
+            channel: packet
+            for channel, packet in zip(batch_channels, batch_packets)
+        }
+        detections_by_channel = {
+            channel: parse_pose_person_detections(result, new_track_confidence)
+            for channel, result in zip(batch_channels, results)
+        }
+        reid_now = perf_counter()
+        try:
+            embedded_count, reused_reid_count = assign_batch_reid_embeddings(
+                packets_by_channel,
+                detections_by_channel,
+                trackers,
+                embedder,
+                reid_now,
+                reid_refresh_seconds,
+            )
+        except Exception as error:
+            print(f"[REID ERROR] {error}")
+            stop_event.wait(0.05)
+            continue
+
+        inference_ms = (perf_counter() - inference_start) * 1000.0
+        now = perf_counter()
+        frame_sizes: dict[int, tuple[int, int]] = {}
+
+        tracks_for_memory_update: list[tuple[int, LocalPersonTrack]] = []
+
+        # Stage 1: update every local tracker and make provisional assignment
+        # decisions. Identity memory is intentionally not updated yet.
+        for channel in batch_channels:
+            packet = packets_by_channel[channel]
+            frame_height, frame_width = packet.image.shape[:2]
+            frame_sizes[channel] = (frame_width, frame_height)
+            tracker = trackers[channel]
+            _, ended_tracks, recovery_events = tracker.update(
+                detections_by_channel[channel],
+                frame_width,
+                frame_height,
+                now,
+            )
+
+            for recovery in recovery_events:
+                recovered_id = (
+                    None
+                    if recovery.track.global_id is None
+                    else registry.resolve(recovery.track.global_id)
+                )
+                if recovery.track.global_id is not None:
+                    recovery.track.assignment_source = (
+                        "retired_recovery"
+                        if recovery.reason == "retired"
+                        else "secondary_recovery"
+                    )
+                    recovery.track.assignment_similarity = recovery.score
+                    recovery.track.assignment_last_confirmed_at = now
+                event_logger.log(
+                    "LOCAL_TRACK_RECOVERED",
+                    recovered_id,
+                    channel,
+                    recovery.track.local_id,
+                    best_similarity=recovery.score,
+                    quality=recovery.track.mean_quality,
+                    confidence=recovery.track.confidence,
+                    details=recovery.reason,
+                )
+
+            for ended_track in ended_tracks:
+                if ended_track.confirmed:
+                    event_logger.log(
+                        "TRACK_LOST",
+                        None if ended_track.global_id is None else registry.resolve(ended_track.global_id),
+                        channel,
+                        ended_track.local_id,
+                        quality=ended_track.mean_quality,
+                        confidence=ended_track.confidence,
+                    )
+                    registry.mark_track_lost(channel, ended_track)
+
+            for track in tracker.visible_tracks():
+                if not track.confirmed:
+                    continue
+                previous_state = track.assignment_state
+                previous_id = track.global_id
+                assignment = registry.assign_or_defer(
+                    track, channel, now, tracker
+                )
+                if assignment.decision in {
+                    "recognized",
+                    "stable_track_recognized",
+                    "same_camera_reidentified",
+                    "spatial_recovery",
+                    "identity_replaced",
+                } and (previous_id is None or assignment.decision == "identity_replaced"):
+                    event_logger.log(
+                        "PERSON_RECOGNIZED"
+                        if assignment.decision != "identity_replaced"
+                        else "IDENTITY_REPLACED",
+                        assignment.person_id,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                elif assignment.decision in {
+                    "new_provisional",
+                    "tracking_only_provisional",
+                } and previous_id is None:
+                    event_logger.log(
+                        "PERSON_CREATED_PROVISIONAL",
+                        assignment.person_id,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                elif assignment.decision in {
+                    "ambiguous",
+                    "ambiguous_timeout",
+                    "spatially_blocked",
+                    "collecting",
+                    "collecting_low_quality",
+                    "detached_quarantine",
+                    "duplicate_suppressed",
+                } and previous_state != assignment.decision:
+                    event_logger.log(
+                        "ASSIGNMENT_DEFERRED",
+                        None,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                if track.global_id is not None:
+                    tracks_for_memory_update.append((channel, track))
+
+        registry.prune_active_references(now)
+
+        for channel in CHANNELS:
+            if channel in frame_sizes:
+                continue
+            snapshot = channel_states[channel].snapshot()
+            image = snapshot.processed_frame if snapshot.processed_frame is not None else snapshot.frame
+            if image is not None:
+                frame_sizes[channel] = (image.shape[1], image.shape[0])
+
+        # Stage 2: solve physical contradictions before any newly assigned edge
+        # is allowed to update long-term ReID memory.
+        registry.resolve_active_identity_conflicts(
+            trackers, now, event_logger
+        )
+        registry.update_cannot_links(trackers, frame_sizes, now)
+        cross_matcher.update_zone_occupancy(trackers, frame_sizes, zone_config)
+
+        # Stage 3: only surviving assignment edges may contribute prototypes.
+        for channel, track in tracks_for_memory_update:
+            if track.global_id is None or track.misses != 0:
+                continue
+            bank_result = registry.observe_track(track, channel, now)
+            if (
+                bank_result.startswith("candidate")
+                or bank_result.startswith("seeded_")
+                or "promoted=" in bank_result
+            ):
+                event_logger.log(
+                    "BANK_UPDATE",
+                    registry.resolve(track.global_id),
+                    channel,
+                    track.local_id,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=bank_result,
+                )
+
+            (
+                window_merged,
+                canonical_id,
+                absorbed_id,
+                merge_similarity,
+                merge_margin,
+                merge_support,
+                _merge_reason,
+            ) = registry.try_window_bank_merge(
+                track, channel, trackers, now
+            )
+            if window_merged and canonical_id is not None:
+                event_logger.log(
+                    "WINDOW_BANK_MERGE",
+                    canonical_id,
+                    channel,
+                    track.local_id,
+                    other_person_id=absorbed_id,
+                    best_similarity=merge_similarity,
+                    margin=merge_margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=f"support={merge_support}",
+                )
+
+        # Active cross-camera merging is permitted only for camera pairs listed
+        # in SIMULTANEOUS_VISIBILITY. General non-overlap handover remains a
+        # sequential gallery-recognition problem.
+        cross_matcher.match(trackers, registry, zone_config, now, event_logger)
+        registry.try_provisional_merges(trackers, now, event_logger)
+        registry.resolve_active_identity_conflicts(
+            trackers, now, event_logger
+        )
+
+        for channel in batch_channels:
+            packet = packets_by_channel[channel]
+            tracker = trackers[channel]
+            annotated = draw_channel_result(
+                packet.image,
+                channel,
+                tracker,
+                registry,
+                zone_config,
+                inference_ms,
+            )
+            cv2.putText(
+                annotated,
+                f"ReID new: {embedded_count} reused: {reused_reid_count} | queued low-latency",
+                (10, 58),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            channel_states[channel].set_processed(
+                annotated,
+                packet.frame_id,
+                len(tracker.visible_tracks()),
+                len(tracker.confirmed_tracks()),
+                inference_ms,
+            )
+
+
+
+def normalized_track_speed(
+    track: LocalPersonTrack,
+    frame_width: int,
+    frame_height: int,
+) -> float:
+    diagonal = max(1.0, math.hypot(frame_width, frame_height))
+    return math.hypot(track.velocity[0], track.velocity[1]) / diagonal
+
+
+def reid_refresh_interval_for_track(
+    track: LocalPersonTrack,
+    frame_width: int,
+    frame_height: int,
+    assigned_refresh_seconds: float,
+) -> float:
+    if track.sample_count == 0 or track.global_id is None:
+        return REID_UNASSIGNED_REFRESH_SECONDS
+    if track.assignment_state in {
+        "ambiguous",
+        "ambiguous_timeout",
+        "collecting",
+        "collecting_low_quality",
+        "detached_quarantine",
+        "duplicate_suppressed",
+        "same_camera_reacquired",
+    }:
+        return REID_AMBIGUOUS_REFRESH_SECONDS
+    if (
+        normalized_track_speed(track, frame_width, frame_height)
+        >= REID_FAST_MOTION_NORMALIZED_SPEED
+    ):
+        return REID_FAST_MOTION_REFRESH_SECONDS
+    return assigned_refresh_seconds
+
+
+def submit_reid_tasks_for_channel(
+    packet: FramePacket,
+    channel: int,
+    detections: list[Detection],
+    tracker: LocalPersonTracker,
+    reid_pipeline: ReIDPipeline,
+    now: float,
+    assigned_refresh_seconds: float,
+) -> tuple[int, int, int]:
+    """Submit only identity-useful crops; never wait for OSNet here."""
+    frame = packet.image
+    frame_height, frame_width = frame.shape[:2]
+    all_boxes = [detection.box for detection in detections]
+    submitted = 0
+    reused = 0
+    rejected = 0
+
+    for detection in detections:
+        detection.quality = detection_quality(frame, detection, all_boxes)
+        local_id = detection.assigned_local_id
+        if local_id is None or detection.quality < REID_MIN_EXTRACTION_QUALITY:
+            rejected += 1
+            continue
+        track = tracker.find_track(local_id)
+        if track is None:
+            rejected += 1
+            continue
+        track_key = (channel, local_id)
+        refresh_interval = reid_refresh_interval_for_track(
+            track,
+            frame_width,
+            frame_height,
+            assigned_refresh_seconds,
+        )
+        if now - track.last_sample_at < refresh_interval:
+            reused += 1
+            continue
+        if reid_pipeline.is_pending(track_key):
+            reused += 1
+            continue
+        crop = extract_reid_crop(frame, detection.box)
+        if crop is None:
+            rejected += 1
+            continue
+        if reid_pipeline.submit(
+            ReIDTask(
+                channel=channel,
+                local_id=local_id,
+                frame_id=packet.frame_id,
+                captured_at=packet.captured_at,
+                quality=detection.quality,
+                crop=crop,
+            )
+        ):
+            submitted += 1
+        else:
+            rejected += 1
+    return submitted, reused, rejected
+
+
+def select_motion_priority_batch(
+    channel_states: dict[int, ChannelState],
+    trackers: dict[int, LocalPersonTracker],
+    detector_batch_size: int,
+    now: float,
+    idle_scan_interval_seconds: float,
+    tracked_idle_scan_interval_seconds: float,
+    active_min_interval_seconds: float,
+    candidate_channels: Optional[list[int]] = None,
+) -> list[tuple[int, FramePacket]]:
+    candidates: list[tuple[float, int]] = []
+    scheduling_channels = CHANNELS if candidate_channels is None else candidate_channels
+    for channel in scheduling_channels:
+        pending, motion_score, motion_active, last_scheduled, latest_at = (
+            channel_states[channel].scheduling_info(now)
+        )
+        if pending <= 0:
+            continue
+        tracker = trackers[channel]
+        has_live_track = bool(tracker.tracks)
+        elapsed = now - last_scheduled
+        if motion_active:
+            minimum_interval = active_min_interval_seconds
+        elif has_live_track:
+            minimum_interval = tracked_idle_scan_interval_seconds
+        else:
+            minimum_interval = idle_scan_interval_seconds
+        if elapsed < minimum_interval:
+            continue
+
+        # Tracked cameras rank first so a seated person remains continuously
+        # observed. Motion wakes an otherwise idle camera. The elapsed and
+        # frame-age terms preserve fairness and prevent starvation.
+        priority = elapsed
+        if has_live_track:
+            priority += TRACK_PRIORITY_BONUS
+        if motion_active:
+            priority += MOTION_PRIORITY_BONUS
+        priority += 1000.0 * motion_score
+        priority += max(0.0, now - latest_at)
+        candidates.append((priority, channel))
+
+    candidates.sort(reverse=True)
+    selected: list[tuple[int, FramePacket]] = []
+    for _priority, channel in candidates[:detector_batch_size]:
+        packet = channel_states[channel].get_latest_frame(now)
+        if packet is not None:
+            selected.append((channel, packet))
+    return selected
+
+
+def _single_detector_inference_worker(
+    channel_states: dict[int, ChannelState],
+    stop_event: threading.Event,
+    detector: YOLO,
+    reid_pipeline: ReIDPipeline,
+    trackers: dict[int, LocalPersonTracker],
+    registry: PersonRegistry,
+    cross_matcher: CrossCameraMatcher,
+    zone_config: HandoverZoneConfig,
+    event_logger: EventLogger,
+    image_size: int,
+    new_track_confidence: float,
+    detector_low_confidence: float,
+    detector_batch_size: int,
+    batch_gather_seconds: float,
+    idle_scan_interval_seconds: float,
+    tracked_idle_scan_interval_seconds: float,
+    active_min_interval_seconds: float,
+    assigned_reid_refresh_seconds: float,
+) -> None:
+    predict_arguments = {
+        "conf": detector_low_confidence,
+        "imgsz": image_size,
+        "device": DEVICE,
+        "half": USE_HALF,
+        "max_det": MAX_DETECTIONS_PER_CAMERA,
+        "classes": [PERSON_CLASS_ID],
+        "verbose": False,
+    }
+
+    while not stop_event.is_set():
+        loop_now = perf_counter()
+        reid_pipeline.drain_results(trackers, loop_now)
+        selected = select_motion_priority_batch(
+            channel_states,
+            trackers,
+            detector_batch_size,
+            loop_now,
+            idle_scan_interval_seconds,
+            tracked_idle_scan_interval_seconds,
+            active_min_interval_seconds,
+        )
+
+        # Give newly arriving active frames a very short chance to join the GPU
+        # batch. We never wait for idle cameras merely to fill the batch.
+        gather_deadline = perf_counter() + batch_gather_seconds
+        already_selected = {channel for channel, _packet in selected}
+        while len(selected) < detector_batch_size and perf_counter() < gather_deadline:
+            extra = select_motion_priority_batch(
+                channel_states,
+                trackers,
+                detector_batch_size - len(selected),
+                perf_counter(),
+                idle_scan_interval_seconds,
+                tracked_idle_scan_interval_seconds,
+                active_min_interval_seconds,
+            )
+            for channel, packet in extra:
+                if channel in already_selected:
+                    continue
+                already_selected.add(channel)
+                selected.append((channel, packet))
+                if len(selected) >= detector_batch_size:
+                    break
+            if len(selected) < detector_batch_size:
+                stop_event.wait(0.0005)
+
+        if not selected:
+            stop_event.wait(0.001)
+            continue
+
+        batch_channels = [channel for channel, _packet in selected]
+        batch_packets = [packet for _channel, packet in selected]
+        inference_start = perf_counter()
+        images = [packet.image for packet in batch_packets]
+        try:
+            with torch.inference_mode():
+                results = detector.predict(source=images, **predict_arguments)
+        except Exception as error:
+            print(f"[DETECTOR ERROR] {error}")
+            stop_event.wait(0.05)
+            continue
+
+        detector_ms = (perf_counter() - inference_start) * 1000.0
+        packets_by_channel = {
+            channel: packet
+            for channel, packet in zip(batch_channels, batch_packets)
+        }
+        detections_by_channel = {
+            channel: parse_pose_person_detections(result, new_track_confidence)
+            for channel, result in zip(batch_channels, results)
+        }
+        now = perf_counter()
+        frame_sizes: dict[int, tuple[int, int]] = {}
+        tracks_for_memory_update: list[tuple[int, LocalPersonTrack]] = []
+        total_reid_submitted = 0
+        total_reid_reused = 0
+        total_reid_rejected = 0
+
+        # Stage 1: update every local tracker and make provisional assignment
+        # decisions. Identity memory is intentionally not updated yet.
+        for channel in batch_channels:
+            packet = packets_by_channel[channel]
+            frame_height, frame_width = packet.image.shape[:2]
+            frame_sizes[channel] = (frame_width, frame_height)
+            tracker = trackers[channel]
+            _, ended_tracks, recovery_events = tracker.update(
+                detections_by_channel[channel],
+                frame_width,
+                frame_height,
+                now,
+            )
+
+            submitted, reused, rejected = submit_reid_tasks_for_channel(
+                packet,
+                channel,
+                detections_by_channel[channel],
+                tracker,
+                reid_pipeline,
+                now,
+                assigned_reid_refresh_seconds,
+            )
+            total_reid_submitted += submitted
+            total_reid_reused += reused
+            total_reid_rejected += rejected
+
+            for recovery in recovery_events:
+                recovered_id = (
+                    None
+                    if recovery.track.global_id is None
+                    else registry.resolve(recovery.track.global_id)
+                )
+                if recovery.track.global_id is not None:
+                    recovery.track.assignment_source = (
+                        "retired_recovery"
+                        if recovery.reason == "retired"
+                        else "secondary_recovery"
+                    )
+                    recovery.track.assignment_similarity = recovery.score
+                    recovery.track.assignment_last_confirmed_at = now
+                event_logger.log(
+                    "LOCAL_TRACK_RECOVERED",
+                    recovered_id,
+                    channel,
+                    recovery.track.local_id,
+                    best_similarity=recovery.score,
+                    quality=recovery.track.mean_quality,
+                    confidence=recovery.track.confidence,
+                    details=recovery.reason,
+                )
+
+            for ended_track in ended_tracks:
+                if ended_track.confirmed:
+                    event_logger.log(
+                        "TRACK_LOST",
+                        None if ended_track.global_id is None else registry.resolve(ended_track.global_id),
+                        channel,
+                        ended_track.local_id,
+                        quality=ended_track.mean_quality,
+                        confidence=ended_track.confidence,
+                    )
+                    registry.mark_track_lost(channel, ended_track)
+
+            for track in tracker.visible_tracks():
+                if not track.confirmed:
+                    continue
+                previous_state = track.assignment_state
+                previous_id = track.global_id
+                assignment = registry.assign_or_defer(
+                    track, channel, now, tracker
+                )
+                if assignment.decision in {
+                    "recognized",
+                    "stable_track_recognized",
+                    "same_camera_reidentified",
+                    "spatial_recovery",
+                    "identity_replaced",
+                } and (previous_id is None or assignment.decision == "identity_replaced"):
+                    event_logger.log(
+                        "PERSON_RECOGNIZED"
+                        if assignment.decision != "identity_replaced"
+                        else "IDENTITY_REPLACED",
+                        assignment.person_id,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                elif assignment.decision in {
+                    "new_provisional",
+                    "tracking_only_provisional",
+                } and previous_id is None:
+                    event_logger.log(
+                        "PERSON_CREATED_PROVISIONAL",
+                        assignment.person_id,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                elif assignment.decision in {
+                    "ambiguous",
+                    "ambiguous_timeout",
+                    "spatially_blocked",
+                    "collecting",
+                    "collecting_low_quality",
+                    "detached_quarantine",
+                    "duplicate_suppressed",
+                } and previous_state != assignment.decision:
+                    event_logger.log(
+                        "ASSIGNMENT_DEFERRED",
+                        None,
+                        channel,
+                        track.local_id,
+                        best_similarity=assignment.best_similarity,
+                        second_similarity=assignment.second_similarity,
+                        margin=assignment.margin,
+                        quality=track.mean_quality,
+                        confidence=track.confidence,
+                        details=assignment.decision,
+                    )
+                if track.global_id is not None:
+                    tracks_for_memory_update.append((channel, track))
+
+        registry.prune_active_references(now)
+
+        for channel in CHANNELS:
+            if channel in frame_sizes:
+                continue
+            snapshot = channel_states[channel].snapshot()
+            image = snapshot.processed_frame if snapshot.processed_frame is not None else snapshot.frame
+            if image is not None:
+                frame_sizes[channel] = (image.shape[1], image.shape[0])
+
+        # Stage 2: solve physical contradictions before any newly assigned edge
+        # is allowed to update long-term ReID memory.
+        registry.resolve_active_identity_conflicts(
+            trackers, now, event_logger
+        )
+        registry.update_cannot_links(trackers, frame_sizes, now)
+        cross_matcher.update_zone_occupancy(trackers, frame_sizes, zone_config)
+
+        # Stage 3: only surviving assignment edges may contribute prototypes.
+        for channel, track in tracks_for_memory_update:
+            if track.global_id is None or track.misses != 0:
+                continue
+            bank_result = registry.observe_track(track, channel, now)
+            if (
+                bank_result.startswith("candidate")
+                or bank_result.startswith("seeded_")
+                or "promoted=" in bank_result
+            ):
+                event_logger.log(
+                    "BANK_UPDATE",
+                    registry.resolve(track.global_id),
+                    channel,
+                    track.local_id,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=bank_result,
+                )
+
+            (
+                window_merged,
+                canonical_id,
+                absorbed_id,
+                merge_similarity,
+                merge_margin,
+                merge_support,
+                _merge_reason,
+            ) = registry.try_window_bank_merge(
+                track, channel, trackers, now
+            )
+            if window_merged and canonical_id is not None:
+                event_logger.log(
+                    "WINDOW_BANK_MERGE",
+                    canonical_id,
+                    channel,
+                    track.local_id,
+                    other_person_id=absorbed_id,
+                    best_similarity=merge_similarity,
+                    margin=merge_margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=f"support={merge_support}",
+                )
+
+        # Active cross-camera merging is permitted only for camera pairs listed
+        # in SIMULTANEOUS_VISIBILITY. General non-overlap handover remains a
+        # sequential gallery-recognition problem.
+        cross_matcher.match(trackers, registry, zone_config, now, event_logger)
+        registry.try_provisional_merges(trackers, now, event_logger)
+        registry.resolve_active_identity_conflicts(
+            trackers, now, event_logger
+        )
+
+        reid_snapshot = reid_pipeline.snapshot()
+        for channel in batch_channels:
+            packet = packets_by_channel[channel]
+            tracker = trackers[channel]
+            annotated = draw_channel_result(
+                packet.image,
+                channel,
+                tracker,
+                registry,
+                zone_config,
+                detector_ms,
+            )
+            cv2.putText(
+                annotated,
+                (
+                    f"ReID submit:{total_reid_submitted} reuse:{total_reid_reused} "
+                    f"q:{reid_snapshot.queued} pending:{reid_snapshot.pending}"
+                ),
+                (10, 58),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            channel_states[channel].set_processed(
+                annotated,
+                packet.frame_id,
+                len(tracker.visible_tracks()),
+                len(tracker.confirmed_tracks()),
+                detector_ms,
+            )
+
+
+
+# =============================================================================
+# Concurrent YOLO worker pool and single-writer coordinator
+# =============================================================================
+
+
+def partition_channels_for_workers(
+    channels: list[int],
+    worker_count: int,
+) -> list[list[int]]:
+    """Create balanced, stable camera groups for detector workers."""
+    worker_count = max(1, min(int(worker_count), len(channels)))
+    base_size, remainder = divmod(len(channels), worker_count)
+    groups: list[list[int]] = []
+    cursor = 0
+    for worker_id in range(worker_count):
+        group_size = base_size + (1 if worker_id < remainder else 0)
+        groups.append(channels[cursor:cursor + group_size])
+        cursor += group_size
+    return groups
+
+
+class DetectorWorkerPool:
+    """Thread-safe pool of independent Ultralytics YOLO Pose model instances.
+
+    A worker owns its model, task queue, and optional CUDA stream. Worker
+    threads never touch trackers or registry state; they only convert pose-model
+    person boxes into plain CPU-side Detection objects and publish a result message.
+    """
+
+    def __init__(
+        self,
+        model_path: str,
+        worker_count: int,
+        worker_batch_size: int,
+        image_size: int,
+        new_track_confidence: float,
+        detector_low_confidence: float,
+        symbol_model_path: Optional[Path] = None,
+        symbol_preprocessing: str = "clahe",
+        symbol_confidence: float = SYMBOL_CONFIDENCE,
+        result_queue_size: int = DETECTOR_RESULT_QUEUE_SIZE,
+        use_explicit_cuda_streams: bool = DETECTOR_USE_EXPLICIT_CUDA_STREAMS,
+    ) -> None:
+        self.model_path = model_path
+        self.worker_count = max(1, min(int(worker_count), len(CHANNELS)))
+        self.worker_batch_size = max(1, int(worker_batch_size))
+        self.image_size = int(image_size)
+        self.new_track_confidence = float(new_track_confidence)
+        self.symbol_model_path = (
+            None if symbol_model_path is None else Path(symbol_model_path)
+        )
+        self.symbol_preprocessing = str(symbol_preprocessing)
+        self.symbol_confidence = float(symbol_confidence)
+        self.use_explicit_cuda_streams = bool(
+            use_explicit_cuda_streams and torch.cuda.is_available()
+        )
+        self.channel_groups = partition_channels_for_workers(
+            list(CHANNELS), self.worker_count
+        )
+        self.predict_arguments = {
+            "conf": float(detector_low_confidence),
+            "imgsz": self.image_size,
+            "device": DEVICE,
+            "half": USE_HALF,
+            "max_det": MAX_DETECTIONS_PER_CAMERA,
+            "classes": [PERSON_CLASS_ID],
+            "verbose": False,
+        }
+        self.helmet_predict_arguments = {
+            "conf": HELMET_CONFIDENCE,
+            "imgsz": HELMET_IMAGE_SIZE,
+            "device": DEVICE,
+            "half": USE_HALF,
+            "max_det": HELMET_MAX_DETECTIONS_PER_PERSON,
+            "verbose": False,
+        }
+        self.symbol_predict_arguments = {
+            "conf": self.symbol_confidence,
+            "imgsz": SYMBOL_IMAGE_SIZE,
+            "device": DEVICE,
+            "half": USE_HALF,
+            "max_det": SYMBOL_MAX_DETECTIONS_PER_HELMET,
+            "verbose": False,
+        }
+        self.task_queues: list[queue.Queue[DetectorBatchTask]] = [
+            queue.Queue(maxsize=1) for _ in range(self.worker_count)
+        ]
+        self.result_queue: queue.Queue[DetectorBatchResult] = queue.Queue(
+            maxsize=max(self.worker_count * 2, int(result_queue_size))
+        )
+        self.state_lock = threading.Lock()
+        self.model_init_lock = threading.Lock()
+        self.ready = [False] * self.worker_count
+        self.busy = [False] * self.worker_count
+        self.failed = [False] * self.worker_count
+        self.completed_batches = [0] * self.worker_count
+        self.completed_frames = [0] * self.worker_count
+        self.total_batch_ms = [0.0] * self.worker_count
+        self.last_batch_size = [0] * self.worker_count
+        self.last_batch_ms = [0.0] * self.worker_count
+        self.error_count = [0] * self.worker_count
+        self.threads: list[threading.Thread] = []
+
+    def start(self, stop_event: threading.Event) -> None:
+        if self.threads:
+            return
+        for worker_id in range(self.worker_count):
+            thread = threading.Thread(
+                target=self._worker,
+                args=(worker_id, stop_event),
+                name=f"YOLOWorker-{worker_id}",
+                daemon=True,
+            )
+            self.threads.append(thread)
+            thread.start()
+
+    def join(self, timeout_per_worker: float = 4.0) -> None:
+        for thread in self.threads:
+            thread.join(timeout=timeout_per_worker)
+
+    def channels_for_worker(self, worker_id: int) -> list[int]:
+        return list(self.channel_groups[worker_id])
+
+    def is_available(self, worker_id: int) -> bool:
+        with self.state_lock:
+            return (
+                self.ready[worker_id]
+                and not self.failed[worker_id]
+                and not self.busy[worker_id]
+            )
+
+    def submit(
+        self,
+        worker_id: int,
+        selected: list[tuple[int, FramePacket]],
+    ) -> bool:
+        if not selected:
+            return False
+        with self.state_lock:
+            if (
+                not self.ready[worker_id]
+                or self.failed[worker_id]
+                or self.busy[worker_id]
+            ):
+                return False
+            self.busy[worker_id] = True
+        task = DetectorBatchTask(
+            worker_id=worker_id,
+            channels=tuple(channel for channel, _packet in selected),
+            packets=tuple(packet for _channel, packet in selected),
+            submitted_at=perf_counter(),
+        )
+        try:
+            self.task_queues[worker_id].put_nowait(task)
+            return True
+        except queue.Full:
+            with self.state_lock:
+                self.busy[worker_id] = False
+            return False
+
+    def drain_results(self, maximum: int = 64) -> list[DetectorBatchResult]:
+        results: list[DetectorBatchResult] = []
+        for _ in range(maximum):
+            try:
+                result = self.result_queue.get_nowait()
+            except queue.Empty:
+                break
+            with self.state_lock:
+                self.busy[result.worker_id] = False
+            results.append(result)
+            self.result_queue.task_done()
+        return results
+
+    def snapshots(self) -> list[DetectorWorkerSnapshot]:
+        with self.state_lock:
+            output: list[DetectorWorkerSnapshot] = []
+            for worker_id in range(self.worker_count):
+                completed = self.completed_batches[worker_id]
+                output.append(
+                    DetectorWorkerSnapshot(
+                        worker_id=worker_id,
+                        channels=tuple(self.channel_groups[worker_id]),
+                        ready=self.ready[worker_id],
+                        busy=self.busy[worker_id],
+                        failed=self.failed[worker_id],
+                        completed_batches=completed,
+                        completed_frames=self.completed_frames[worker_id],
+                        last_batch_size=self.last_batch_size[worker_id],
+                        last_batch_ms=self.last_batch_ms[worker_id],
+                        average_batch_ms=(
+                            self.total_batch_ms[worker_id] / completed
+                            if completed > 0 else 0.0
+                        ),
+                        error_count=self.error_count[worker_id],
+                    )
+                )
+            return output
+
+    def _publish_result(
+        self,
+        result: DetectorBatchResult,
+        stop_event: threading.Event,
+    ) -> None:
+        while not stop_event.is_set():
+            try:
+                self.result_queue.put(result, timeout=0.05)
+                return
+            except queue.Full:
+                continue
+        # Let the coordinator release the worker even during shutdown.
+        try:
+            self.result_queue.put_nowait(result)
+        except queue.Full:
+            with self.state_lock:
+                self.busy[result.worker_id] = False
+
+    def _worker(self, worker_id: int, stop_event: threading.Event) -> None:
+        detector: Optional[YOLO] = None
+        helmet_detector: Optional[YOLO] = None
+        symbol_detector: Optional[YOLO] = None
+        symbol_clahe: Optional[cv2.CLAHE] = None
+        cuda_stream: Optional[torch.cuda.Stream] = None
+        try:
+            # Model construction is serialized to reduce startup-time disk and
+            # CUDA allocator contention while still keeping one model instance
+            # permanently owned by each inference thread.
+            with self.model_init_lock:
+                if torch.cuda.is_available() and isinstance(DEVICE, int):
+                    torch.cuda.set_device(DEVICE)
+                detector = YOLO(self.model_path, task="pose")
+                if HELMET_REID:
+                    if not HELMET_MODEL_PATH.is_file():
+                        raise FileNotFoundError(
+                            f"Helmet model not found: {HELMET_MODEL_PATH}"
+                        )
+                    helmet_detector = YOLO(str(HELMET_MODEL_PATH), task="detect")
+                    if self.symbol_model_path is not None:
+                        if not self.symbol_model_path.is_file():
+                            raise FileNotFoundError(
+                                f"Symbol model not found: {self.symbol_model_path}"
+                            )
+                        symbol_detector = YOLO(
+                            str(self.symbol_model_path),
+                            task="detect",
+                        )
+                        symbol_semantics = validate_symbol_model_classes(
+                            getattr(symbol_detector, "names", {})
+                        )
+                        print(
+                            f"[SYMBOL MODEL {worker_id}] semantics={symbol_semantics}"
+                        )
+                        if self.symbol_preprocessing == "clahe":
+                            symbol_clahe = cv2.createCLAHE(
+                                clipLimit=SYMBOL_CLAHE_CLIP_LIMIT,
+                                tileGridSize=SYMBOL_CLAHE_GRID_SIZE,
+                            )
+                if self.use_explicit_cuda_streams:
+                    cuda_stream = torch.cuda.Stream(device=DEVICE)
+            with self.state_lock:
+                self.ready[worker_id] = True
+            print(
+                f"[YOLO POSE WORKER {worker_id}] ready channels="
+                f"{self.channel_groups[worker_id]} stream="
+                f"{'cuda' if cuda_stream is not None else 'default'} "
+                f"helmet={'on' if helmet_detector is not None else 'off'} "
+                f"symbol={'on' if symbol_detector is not None else 'off'} "
+                f"symbol_pre={self.symbol_preprocessing}"
+            )
+        except Exception as error:
+            with self.state_lock:
+                self.failed[worker_id] = True
+                self.error_count[worker_id] += 1
+            print(f"[YOLO POSE WORKER {worker_id} INIT ERROR] {error}")
+            return
+
+        while not stop_event.is_set() or not self.task_queues[worker_id].empty():
+            try:
+                task = self.task_queues[worker_id].get(timeout=0.05)
+            except queue.Empty:
+                continue
+
+            started = perf_counter()
+            detections_by_channel: dict[int, list[Detection]] = {}
+            error_text: Optional[str] = None
+            try:
+                images = [packet.image for packet in task.packets]
+                with torch.inference_mode():
+                    if cuda_stream is not None:
+                        with torch.cuda.stream(cuda_stream):
+                            raw_results = detector.predict(
+                                source=images,
+                                **self.predict_arguments,
+                            )
+                            parsed = [
+                                parse_pose_person_detections(
+                                    result, self.new_track_confidence
+                                )
+                                for result in raw_results
+                            ]
+                            detections_by_channel = {
+                                channel: detections
+                                for channel, detections in zip(task.channels, parsed)
+                            }
+                            if helmet_detector is not None:
+                                apply_helmet_detector_to_pose_crops(
+                                    helmet_detector,
+                                    task.channels,
+                                    task.packets,
+                                    detections_by_channel,
+                                    self.helmet_predict_arguments,
+                                )
+                                if symbol_detector is not None:
+                                    apply_symbol_detector_to_helmet_crops(
+                                        symbol_detector,
+                                        task.channels,
+                                        task.packets,
+                                        detections_by_channel,
+                                        self.symbol_predict_arguments,
+                                        self.symbol_preprocessing,
+                                        symbol_clahe,
+                                    )
+                        # Synchronize only this worker's stream. Other workers
+                        # may continue submitting work on their own streams.
+                        cuda_stream.synchronize()
+                    else:
+                        raw_results = detector.predict(
+                            source=images,
+                            **self.predict_arguments,
+                        )
+                        parsed = [
+                            parse_pose_person_detections(
+                                result, self.new_track_confidence
+                            )
+                            for result in raw_results
+                        ]
+                        detections_by_channel = {
+                            channel: detections
+                            for channel, detections in zip(task.channels, parsed)
+                        }
+                        if helmet_detector is not None:
+                            apply_helmet_detector_to_pose_crops(
+                                helmet_detector,
+                                task.channels,
+                                task.packets,
+                                detections_by_channel,
+                                self.helmet_predict_arguments,
+                            )
+                            if symbol_detector is not None:
+                                apply_symbol_detector_to_helmet_crops(
+                                    symbol_detector,
+                                    task.channels,
+                                    task.packets,
+                                    detections_by_channel,
+                                    self.symbol_predict_arguments,
+                                    self.symbol_preprocessing,
+                                    symbol_clahe,
+                                )
+            except Exception as error:
+                error_text = str(error)
+                print(f"[YOLO POSE WORKER {worker_id} ERROR] {error}")
+
+            detector_ms = (perf_counter() - started) * 1000.0
+            with self.state_lock:
+                self.completed_batches[worker_id] += 1
+                self.completed_frames[worker_id] += len(task.channels)
+                self.total_batch_ms[worker_id] += detector_ms
+                self.last_batch_size[worker_id] = len(task.channels)
+                self.last_batch_ms[worker_id] = detector_ms
+                if error_text is not None:
+                    self.error_count[worker_id] += 1
+
+            self._publish_result(
+                DetectorBatchResult(
+                    worker_id=worker_id,
+                    channels=task.channels,
+                    packets=task.packets,
+                    detections_by_channel=detections_by_channel,
+                    detector_ms=detector_ms,
+                    finished_at=perf_counter(),
+                    error=error_text,
+                ),
+                stop_event,
+            )
+            self.task_queues[worker_id].task_done()
+
+
+def process_helmet_detector_batch_result(
+    detector_result: DetectorBatchResult,
+    channel_states: dict[int, ChannelState],
+    trackers: dict[int, LocalPersonTracker],
+    registry: PersonRegistry,
+    zone_config: HandoverZoneConfig,
+    source_zone_config: SourceZoneConfig,
+    event_logger: EventLogger,
+) -> None:
+    """Apply pose+helmet+symbol output and reconcile code-based identities."""
+    if detector_result.error is not None:
+        return
+
+    fresh_pairs: list[tuple[int, FramePacket]] = []
+    for channel, packet in zip(detector_result.channels, detector_result.packets):
+        if packet.frame_id <= channel_states[channel].snapshot().processed_frame_id:
+            continue
+        fresh_pairs.append((channel, packet))
+    if not fresh_pairs:
+        return
+
+    now = detector_result.finished_at
+    for channel, packet in fresh_pairs:
+        frame_height, frame_width = packet.image.shape[:2]
+        tracker = trackers[channel]
+        detections = detector_result.detections_by_channel.get(channel, [])
+        _, ended_tracks, recovery_events = tracker.update(
+            detections,
+            frame_width,
+            frame_height,
+            now,
+        )
+
+        for track in tracker.visible_tracks():
+            update_track_behavior(
+                track,
+                channel,
+                source_zone_config,
+                frame_width,
+                frame_height,
+                now,
+                registry,
+                event_logger,
+            )
+            if (
+                track.helmet_code is not None
+                and track.helmet_code_logged_revision < track.helmet_code_revision
+            ):
+                event_logger.log(
+                    "HELMET_CODE_INFERRED",
+                    None,
+                    channel,
+                    track.local_id,
+                    confidence=track.helmet_code_confidence,
+                    details=(
+                        f"code={track.helmet_code} bits={track.helmet_code_bits}; "
+                        f"{symbol_evidence_debug_text(track)}"
+                    ),
+                )
+                track.helmet_code_logged_revision = track.helmet_code_revision
+
+        for recovery in recovery_events:
+            recovered_id = (
+                None
+                if recovery.track.global_id is None
+                else registry.resolve(recovery.track.global_id)
+            )
+            event_logger.log(
+                "LOCAL_TRACK_RECOVERED",
+                recovered_id,
+                channel,
+                recovery.track.local_id,
+                best_similarity=recovery.score,
+                confidence=recovery.track.confidence,
+                details=(
+                    f"{recovery.reason};helmet_mode=1;"
+                    f"code={recovery.track.helmet_code}"
+                ),
+            )
+
+        for ended_track in ended_tracks:
+            if not ended_track.confirmed:
+                continue
+            ended_person_id = (
+                None
+                if ended_track.global_id is None
+                else registry.resolve(ended_track.global_id)
+            )
+            event_logger.log(
+                "LOCAL_TRACK_LOST",
+                ended_person_id,
+                channel,
+                ended_track.local_id,
+                confidence=ended_track.confidence,
+                details=(
+                    f"helmet_mode=1;code={ended_track.helmet_code};"
+                    f"bits={ended_track.helmet_code_bits}"
+                ),
+            )
+            registry.mark_track_lost(channel, ended_track)
+
+    # Resolve all currently visible code candidates together. This is what
+    # prevents the same code from occupying two local tracks on one camera, or
+    # two cameras not explicitly paired in SIMULTANEOUS_VISIBILITY.
+    registry.reconcile_helmet_code_assignments(
+        trackers,
+        now,
+        event_logger,
+    )
+
+    for channel, packet in fresh_pairs:
+        tracker = trackers[channel]
+        annotated = draw_channel_result(
+            packet.image,
+            channel,
+            tracker,
+            registry,
+            zone_config,
+            detector_result.detector_ms,
+            source_zone_config,
+        )
+        if UI_DEBUG_MODE:
+            helmet_count = sum(
+                len(track.helmet_detections)
+                for track in tracker.visible_tracks()
+            )
+            symbol_count = sum(
+                len(helmet.symbol_detections)
+                for track in tracker.visible_tracks()
+                for helmet in track.helmet_detections
+            )
+            assigned_codes = sum(
+                track.global_id is not None and track.helmet_code is not None
+                for track in tracker.visible_tracks()
+            )
+            cv2.putText(
+                annotated,
+                (
+                    f"W{detector_result.worker_id} code-ReID "
+                    f"helmet:{helmet_count} symbol:{symbol_count} "
+                    f"assigned:{assigned_codes} OSNet:off"
+                ),
+                (10, 58),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+        channel_states[channel].set_processed(
+            annotated,
+            packet.frame_id,
+            len(tracker.visible_tracks()),
+            len(tracker.confirmed_tracks()),
+            detector_result.detector_ms,
+        )
+
+def process_detector_batch_result(
+    detector_result: DetectorBatchResult,
+    channel_states: dict[int, ChannelState],
+    reid_pipeline: ReIDPipeline,
+    trackers: dict[int, LocalPersonTracker],
+    registry: PersonRegistry,
+    cross_matcher: CrossCameraMatcher,
+    zone_config: HandoverZoneConfig,
+    source_zone_config: SourceZoneConfig,
+    event_logger: EventLogger,
+    assigned_reid_refresh_seconds: float,
+) -> None:
+    """Apply one completed detector batch in the single coordinator thread."""
+    if HELMET_REID:
+        process_helmet_detector_batch_result(
+            detector_result,
+            channel_states,
+            trackers,
+            registry,
+            zone_config,
+            source_zone_config,
+            event_logger,
+        )
+        return
+    if detector_result.error is not None:
+        return
+
+    fresh_pairs: list[tuple[int, FramePacket]] = []
+    for channel, packet in zip(detector_result.channels, detector_result.packets):
+        if packet.frame_id <= channel_states[channel].snapshot().processed_frame_id:
+            continue
+        fresh_pairs.append((channel, packet))
+    if not fresh_pairs:
+        return
+
+    batch_channels = [channel for channel, _packet in fresh_pairs]
+    packets_by_channel = {
+        channel: packet for channel, packet in fresh_pairs
+    }
+    detections_by_channel = {
+        channel: detector_result.detections_by_channel.get(channel, [])
+        for channel in batch_channels
+    }
+    detector_ms = detector_result.detector_ms
+    now = perf_counter()
+    frame_sizes: dict[int, tuple[int, int]] = {}
+    tracks_for_memory_update: list[tuple[int, LocalPersonTrack]] = []
+    total_reid_submitted = 0
+    total_reid_reused = 0
+    total_reid_rejected = 0
+
+    # Stage 1: update every local tracker and make provisional assignment
+    # decisions. Identity memory is intentionally not updated yet.
+    for channel in batch_channels:
+        packet = packets_by_channel[channel]
+        frame_height, frame_width = packet.image.shape[:2]
+        frame_sizes[channel] = (frame_width, frame_height)
+        tracker = trackers[channel]
+        _, ended_tracks, recovery_events = tracker.update(
+            detections_by_channel[channel],
+            frame_width,
+            frame_height,
+            now,
+        )
+
+        for visible_track in tracker.visible_tracks():
+            update_track_behavior(
+                visible_track,
+                channel,
+                source_zone_config,
+                frame_width,
+                frame_height,
+                now,
+                registry,
+                event_logger,
+            )
+
+        submitted, reused, rejected = submit_reid_tasks_for_channel(
+            packet,
+            channel,
+            detections_by_channel[channel],
+            tracker,
+            reid_pipeline,
+            now,
+            assigned_reid_refresh_seconds,
+        )
+        total_reid_submitted += submitted
+        total_reid_reused += reused
+        total_reid_rejected += rejected
+
+        for recovery in recovery_events:
+            recovered_id = (
+                None
+                if recovery.track.global_id is None
+                else registry.resolve(recovery.track.global_id)
+            )
+            if recovery.track.global_id is not None:
+                recovery.track.assignment_source = (
+                    "retired_recovery"
+                    if recovery.reason == "retired"
+                    else "secondary_recovery"
+                )
+                recovery.track.assignment_similarity = recovery.score
+                recovery.track.assignment_last_confirmed_at = now
+            event_logger.log(
+                "LOCAL_TRACK_RECOVERED",
+                recovered_id,
+                channel,
+                recovery.track.local_id,
+                best_similarity=recovery.score,
+                quality=recovery.track.mean_quality,
+                confidence=recovery.track.confidence,
+                details=recovery.reason,
+            )
+
+        for ended_track in ended_tracks:
+            if ended_track.confirmed:
+                event_logger.log(
+                    "TRACK_LOST",
+                    None if ended_track.global_id is None else registry.resolve(ended_track.global_id),
+                    channel,
+                    ended_track.local_id,
+                    quality=ended_track.mean_quality,
+                    confidence=ended_track.confidence,
+                )
+                registry.mark_track_lost(channel, ended_track)
+
+        for track in tracker.visible_tracks():
+            if not track.confirmed:
+                continue
+            previous_state = track.assignment_state
+            previous_id = track.global_id
+            assignment = registry.assign_or_defer(
+                track, channel, now, tracker
+            )
+            if assignment.decision in {
+                "recognized",
+                "stable_track_recognized",
+                "same_camera_reidentified",
+                "spatial_recovery",
+                "identity_replaced",
+            } and (previous_id is None or assignment.decision == "identity_replaced"):
+                event_logger.log(
+                    "PERSON_RECOGNIZED"
+                    if assignment.decision != "identity_replaced"
+                    else "IDENTITY_REPLACED",
+                    assignment.person_id,
+                    channel,
+                    track.local_id,
+                    best_similarity=assignment.best_similarity,
+                    second_similarity=assignment.second_similarity,
+                    margin=assignment.margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=assignment.decision,
+                )
+            elif assignment.decision in {
+                "new_provisional",
+                "tracking_only_provisional",
+            } and previous_id is None:
+                event_logger.log(
+                    "PERSON_CREATED_PROVISIONAL",
+                    assignment.person_id,
+                    channel,
+                    track.local_id,
+                    best_similarity=assignment.best_similarity,
+                    second_similarity=assignment.second_similarity,
+                    margin=assignment.margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=assignment.decision,
+                )
+            elif assignment.decision in {
+                "ambiguous",
+                "ambiguous_timeout",
+                "spatially_blocked",
+                "collecting",
+                "collecting_low_quality",
+                "detached_quarantine",
+                "duplicate_suppressed",
+            } and previous_state != assignment.decision:
+                event_logger.log(
+                    "ASSIGNMENT_DEFERRED",
+                    None,
+                    channel,
+                    track.local_id,
+                    best_similarity=assignment.best_similarity,
+                    second_similarity=assignment.second_similarity,
+                    margin=assignment.margin,
+                    quality=track.mean_quality,
+                    confidence=track.confidence,
+                    details=assignment.decision,
+                )
+            if track.global_id is not None:
+                tracks_for_memory_update.append((channel, track))
+
+    registry.prune_active_references(now)
+
+    for channel in CHANNELS:
+        if channel in frame_sizes:
+            continue
+        snapshot = channel_states[channel].snapshot()
+        image = snapshot.processed_frame if snapshot.processed_frame is not None else snapshot.frame
+        if image is not None:
+            frame_sizes[channel] = (image.shape[1], image.shape[0])
+
+    # Stage 2: solve physical contradictions before any newly assigned edge
+    # is allowed to update long-term ReID memory.
+    registry.resolve_active_identity_conflicts(
+        trackers, now, event_logger
+    )
+    registry.update_cannot_links(trackers, frame_sizes, now)
+    cross_matcher.update_zone_occupancy(trackers, frame_sizes, zone_config)
+
+    # Stage 3: only surviving assignment edges may contribute prototypes.
+    for channel, track in tracks_for_memory_update:
+        if track.global_id is None or track.misses != 0:
+            continue
+        bank_result = registry.observe_track(track, channel, now)
+        if (
+            bank_result.startswith("candidate")
+            or bank_result.startswith("seeded_")
+            or "promoted=" in bank_result
+        ):
+            event_logger.log(
+                "BANK_UPDATE",
+                registry.resolve(track.global_id),
+                channel,
+                track.local_id,
+                quality=track.mean_quality,
+                confidence=track.confidence,
+                details=bank_result,
+            )
+
+        (
+            window_merged,
+            canonical_id,
+            absorbed_id,
+            merge_similarity,
+            merge_margin,
+            merge_support,
+            _merge_reason,
+        ) = registry.try_window_bank_merge(
+            track, channel, trackers, now
+        )
+        if window_merged and canonical_id is not None:
+            event_logger.log(
+                "WINDOW_BANK_MERGE",
+                canonical_id,
+                channel,
+                track.local_id,
+                other_person_id=absorbed_id,
+                best_similarity=merge_similarity,
+                margin=merge_margin,
+                quality=track.mean_quality,
+                confidence=track.confidence,
+                details=f"support={merge_support}",
+            )
+
+    # Active cross-camera merging is permitted only for camera pairs listed
+    # in SIMULTANEOUS_VISIBILITY. General non-overlap handover remains a
+    # sequential gallery-recognition problem.
+    cross_matcher.match(trackers, registry, zone_config, now, event_logger)
+    registry.try_provisional_merges(trackers, now, event_logger)
+    registry.resolve_active_identity_conflicts(
+        trackers, now, event_logger
+    )
+
+    reid_snapshot = reid_pipeline.snapshot()
+    for channel in batch_channels:
+        packet = packets_by_channel[channel]
+        tracker = trackers[channel]
+        annotated = draw_channel_result(
+            packet.image,
+            channel,
+            tracker,
+            registry,
+            zone_config,
+            detector_ms,
+            source_zone_config,
+        )
+        if UI_DEBUG_MODE:
+            cv2.putText(
+                annotated,
+                (
+                    f"W{detector_result.worker_id} "
+                    f"ReID submit:{total_reid_submitted} "
+                    f"reuse:{total_reid_reused} q:{reid_snapshot.queued} "
+                    f"pending:{reid_snapshot.pending}"
+                ),
+                (10, 58),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+        channel_states[channel].set_processed(
+            annotated,
+            packet.frame_id,
+            len(tracker.visible_tracks()),
+            len(tracker.confirmed_tracks()),
+            detector_ms,
+        )
+
+
+def select_worker_batch(
+    worker_id: int,
+    detector_pool: DetectorWorkerPool,
+    channel_states: dict[int, ChannelState],
+    trackers: dict[int, LocalPersonTracker],
+    detector_batch_size: int,
+    batch_gather_seconds: float,
+    idle_scan_interval_seconds: float,
+    tracked_idle_scan_interval_seconds: float,
+    active_min_interval_seconds: float,
+    stop_event: threading.Event,
+) -> list[tuple[int, FramePacket]]:
+    worker_channels = detector_pool.channels_for_worker(worker_id)
+    maximum = min(detector_batch_size, len(worker_channels))
+    selected = select_motion_priority_batch(
+        channel_states,
+        trackers,
+        maximum,
+        perf_counter(),
+        idle_scan_interval_seconds,
+        tracked_idle_scan_interval_seconds,
+        active_min_interval_seconds,
+        candidate_channels=worker_channels,
+    )
+
+    # Give another camera assigned to this worker a very short opportunity to
+    # join the call, without waiting for cameras owned by other workers.
+    gather_deadline = perf_counter() + batch_gather_seconds
+    selected_channels = {channel for channel, _packet in selected}
+    while len(selected) < maximum and perf_counter() < gather_deadline:
+        extra_candidates = [
+            channel for channel in worker_channels
+            if channel not in selected_channels
+        ]
+        extra = select_motion_priority_batch(
+            channel_states,
+            trackers,
+            maximum - len(selected),
+            perf_counter(),
+            idle_scan_interval_seconds,
+            tracked_idle_scan_interval_seconds,
+            active_min_interval_seconds,
+            candidate_channels=extra_candidates,
+        )
+        for channel, packet in extra:
+            selected_channels.add(channel)
+            selected.append((channel, packet))
+        if len(selected) < maximum:
+            stop_event.wait(0.0005)
+    return selected
+
+
+def inference_worker(
+    channel_states: dict[int, ChannelState],
+    stop_event: threading.Event,
+    detector_pool: DetectorWorkerPool,
+    reid_pipeline: ReIDPipeline,
+    trackers: dict[int, LocalPersonTracker],
+    registry: PersonRegistry,
+    cross_matcher: CrossCameraMatcher,
+    zone_config: HandoverZoneConfig,
+    source_zone_config: SourceZoneConfig,
+    event_logger: EventLogger,
+    detector_batch_size: int,
+    batch_gather_seconds: float,
+    idle_scan_interval_seconds: float,
+    tracked_idle_scan_interval_seconds: float,
+    active_min_interval_seconds: float,
+    assigned_reid_refresh_seconds: float,
+) -> None:
+    """Schedule independent YOLO workers and serialize all state mutation."""
+    while not stop_event.is_set():
+        did_work = False
+        loop_now = perf_counter()
+        applied_reid, stale_reid = reid_pipeline.drain_results(trackers, loop_now)
+        did_work = did_work or applied_reid > 0 or stale_reid > 0
+
+        completed_results = detector_pool.drain_results()
+        for detector_result in completed_results:
+            process_detector_batch_result(
+                detector_result,
+                channel_states,
+                reid_pipeline,
+                trackers,
+                registry,
+                cross_matcher,
+                zone_config,
+                source_zone_config,
+                event_logger,
+                assigned_reid_refresh_seconds,
+            )
+            did_work = True
+
+        for worker_id in range(detector_pool.worker_count):
+            if not detector_pool.is_available(worker_id):
+                continue
+            selected = select_worker_batch(
+                worker_id,
+                detector_pool,
+                channel_states,
+                trackers,
+                detector_batch_size,
+                batch_gather_seconds,
+                idle_scan_interval_seconds,
+                tracked_idle_scan_interval_seconds,
+                active_min_interval_seconds,
+                stop_event,
+            )
+            if selected and detector_pool.submit(worker_id, selected):
+                did_work = True
+
+        if not did_work:
+            stop_event.wait(0.0005)
+
+    # Apply any results that completed before shutdown so busy flags and final
+    # frames are not left in an inconsistent state.
+    for detector_result in detector_pool.drain_results(maximum=1024):
+        process_detector_batch_result(
+            detector_result,
+            channel_states,
+            reid_pipeline,
+            trackers,
+            registry,
+            cross_matcher,
+            zone_config,
+            source_zone_config,
+            event_logger,
+            assigned_reid_refresh_seconds,
+        )
+
+# =============================================================================
+# Mosaic UI
+# =============================================================================
+
+
+def letterbox_tile(image: np.ndarray, width: int, height: int) -> np.ndarray:
+    if image is None or image.size == 0:
+        return np.zeros((height, width, 3), dtype=np.uint8)
+    source_height, source_width = image.shape[:2]
+    scale = min(width / max(1, source_width), height / max(1, source_height))
+    target_width = max(1, int(round(source_width * scale)))
+    target_height = max(1, int(round(source_height * scale)))
+    resized = cv2.resize(
+        image,
+        (target_width, target_height),
+        interpolation=cv2.INTER_AREA,
+    )
+    canvas = np.zeros((height, width, 3), dtype=np.uint8)
+    x_offset = (width - target_width) // 2
+    y_offset = (height - target_height) // 2
+    canvas[y_offset:y_offset + target_height, x_offset:x_offset + target_width] = resized
+    return canvas
+
+
+def make_channel_tile(snapshot: ChannelSnapshot) -> np.ndarray:
+    if snapshot.processed_frame is not None:
+        base = snapshot.processed_frame
+    elif snapshot.frame is not None:
+        base = snapshot.frame.copy()
+        cv2.putText(
+            base,
+            "Inference pending",
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+    else:
+        base = np.zeros((TILE_HEIGHT, TILE_WIDTH, 3), dtype=np.uint8)
+    tile = letterbox_tile(base, TILE_WIDTH, TILE_HEIGHT)
+    cv2.rectangle(tile, (0, 0), (TILE_WIDTH - 1, TILE_HEIGHT - 1), (80, 80, 80), 1)
+    footer = (
+        f"{snapshot.status} | cap {snapshot.capture_fps:.1f} fps "
+        f"proc {snapshot.processed_fps:.1f} fps | "
+        f"q {snapshot.pending_frames} drop {snapshot.dropped_frames} "
+        f"skip {snapshot.scheduler_skipped_frames} | "
+        f"motion {snapshot.motion_score:.3f}{'*' if snapshot.motion_active else ''}"
+    )
+    cv2.putText(
+        tile,
+        footer,
+        (8, TILE_HEIGHT - 12),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.50,
+        (0, 0, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    return tile
+
+
+def put_lines(
+    tile: np.ndarray,
+    lines: list[str],
+    start_y: int = 28,
+    line_height: int = 28,
+) -> None:
+    for index, line in enumerate(lines):
+        y = start_y + index * line_height
+        if y > TILE_HEIGHT - 10:
+            break
+        cv2.putText(
+            tile,
+            line,
+            (16, y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.72 if index == 0 else 0.56,
+            (0, 255, 255) if index == 0 else (220, 220, 220),
+            2 if index == 0 else 1,
+            cv2.LINE_AA,
+        )
+
+
+def make_status_tile(
+    registry: PersonRegistry,
+    matcher: CrossCameraMatcher,
+    event_logger: EventLogger,
+    stream_type: str,
+    log_path: Path,
+    reid_pipeline: ReIDPipeline,
+    detector_pool: DetectorWorkerPool,
+) -> np.ndarray:
+    tile = np.zeros((TILE_HEIGHT, TILE_WIDTH, 3), dtype=np.uint8)
+    stats = registry.stats()
+    reid_stats = reid_pipeline.snapshot()
+    detector_stats = detector_pool.snapshots()
+    ready_workers = sum(item.ready and not item.failed for item in detector_stats)
+    busy_workers = sum(item.busy for item in detector_stats)
+    worker_summary = " ".join(
+        f"W{item.worker_id}:{item.last_batch_size}/{item.last_batch_ms:.0f}ms"
+        for item in detector_stats
+    )
+    if HELMET_REID:
+        lines = [
+            "HELMET SYMBOL-CODE REID",
+            (
+                f"YOLO workers: {ready_workers}/{len(detector_stats)} ready | "
+                f"busy: {busy_workers}"
+            ),
+            worker_summary or "YOLO workers starting",
+            f"stream: {stream_type} | active code identities: {stats['active']}",
+            (
+                f"global code entities: {stats['helmet_codes']} | "
+                f"blocked conflicts: {stats['helmet_code_conflicts']}"
+            ),
+            "OSNet embeddings/prototype banks: OFF",
+            "global identity registry from stable B0..B7 codes: ON",
+            "local geometry tracking and resurrection: ON",
+            f"helmet model: {HELMET_MODEL_PATH.name}",
+            (
+                f"symbol voting: N={SYMBOL_MIN_DETECTIONS_PER_GROUP} | "
+                f"frames={SYMBOL_MIN_DISTINCT_FRAMES_PER_GROUP} | "
+                f"share={SYMBOL_MIN_WINNER_SHARE:.2f}"
+            ),
+            "square/triangle/circle bits = 4/2/1; dotted=1, plain=0",
+            f"log: {log_path.name}",
+            "Recent events:",
+        ]
+        lines.extend(event_logger.recent(9))
+        put_lines(tile, lines, start_y=28, line_height=25)
+        return tile
+
+    lines = [
+        "STAGED PERSON REID",
+        (
+            f"YOLO workers: {ready_workers}/{len(detector_stats)} ready | "
+            f"busy: {busy_workers}"
+        ),
+        worker_summary or "YOLO workers starting",
+        f"stream: {stream_type} | active: {stats['active']}",
+        (
+            f"entities: {stats['entities']} | confirmed: {stats['confirmed']} | "
+            f"provisional: {stats['provisional']}"
+        ),
+        f"trusted prototypes: {stats['trusted']} | candidates: {stats['candidates']}",
+        f"recognized: {stats['recognized']} | merges: {stats['merges']}",
+        f"deferred: {stats['deferred']} | promotions: {stats['promotions']}",
+        (
+            f"cannot-links: {stats['cannot_links']} person | "
+            f"{stats['track_cannot_links']} track"
+        ),
+        (
+            f"detaches: {stats['detaches']} | replacements: {stats['replacements']} | "
+            f"conflict passes: {stats['conflict_passes']}"
+        ),
+        f"active matches: {matcher.total_matches} | rejected: {matcher.total_rejections}",
+        (
+            f"async ReID q:{reid_stats.queued} pending:{reid_stats.pending} "
+            f"done:{reid_stats.completed} drop:{reid_stats.dropped} stale:{reid_stats.stale}"
+        ),
+        (
+            f"ReID last batch:{reid_stats.last_batch_size} "
+            f"{reid_stats.last_batch_ms:.1f}ms"
+        ),
+        "local recovery: secondary + retired cache enabled",
+        (
+            f"assign >= {registry.assign_threshold:.2f}, margin >= {registry.assign_margin:.2f}, "
+            f"new if < {registry.new_person_max_similarity:.2f}"
+        ),
+        f"merge >= {registry.merge_threshold:.2f}, margin >= {registry.merge_margin:.2f}",
+        f"log: {log_path.name}",
+        "Recent events:",
+    ]
+    lines.extend(event_logger.recent(7))
+    put_lines(tile, lines, start_y=28, line_height=25)
+    return tile
+
+
+def make_validation_tile(
+    zone_config: HandoverZoneConfig,
+    matcher: CrossCameraMatcher,
+) -> np.ndarray:
+    tile = np.zeros((TILE_HEIGHT, TILE_WIDTH, 3), dtype=np.uint8)
+    _version, zones, missing, errors = zone_config.snapshot()
+    if HELMET_REID:
+        simultaneous_pairs = (
+            sum(len(value) for value in SIMULTANEOUS_VISIBILITY.values()) // 2
+        )
+        lines = [
+            "CONTROLS / VALIDATION",
+            "Q / Esc: quit",
+            "S: save mosaic snapshot",
+            "Z: reload handover zones | X: reload source zones",
+            "",
+            "Helmet symbol-code mode:",
+            "- L# remains the channel-local geometry track",
+            "- B# is inferred from confidence-weighted symbol history",
+            "- P# is the global entity bound to that stable B#",
+            "- square/triangle/circle are bits 4/2/1",
+            "- dotted=1 and plain/regular=0 (110b = B6)",
+            "- one B# cannot occupy two local tracks on one channel",
+            "- two channels may share B# only through SIMULTANEOUS_VISIBILITY",
+            f"- configured simultaneous camera pairs: {simultaneous_pairs}",
+            "- OSNet/prototype appearance matching is disabled",
+            "- source-to-concealment pose analysis remains active",
+            "- behavior flags propagate through the B#/P# entity",
+            "",
+            f"helmet model: {HELMET_MODEL_PATH}",
+            f"configured zones: {sum(len(value) for value in zones.values())}",
+            f"zone errors: {len(errors)} | missing reverse links: {len(missing)}",
+        ]
+        problems = list(errors) + list(missing)
+        if problems:
+            lines.append("")
+            lines.append("Problems:")
+            lines.extend(problem[:100] for problem in problems[:6])
+        put_lines(tile, lines, start_y=28, line_height=25)
+        return tile
+
+    lines = [
+        "CONTROLS / VALIDATION",
+        "Q / Esc: quit",
+        "S: save mosaic snapshot",
+        "Z: reload handover zones | X: reload source zones",
+        f"zone-gated handover: {'ON' if matcher.require_zone else 'OFF'}",
+        f"configured zones: {sum(len(value) for value in zones.values())}",
+        f"zone errors: {len(errors)} | missing reverse links: {len(missing)}",
+        (
+            "simultaneous pairs: "
+            + str(sum(len(v) for v in SIMULTANEOUS_VISIBILITY.values()) // 2)
+        ),
+        "",
+        "Identity constraints:",
+        "- one active assignment per person per camera",
+        "- non-listed cameras cannot share an active person",
+        "- weakest conflicting edge is detached to P?",
+        "- detached tracks are quarantined before new-person creation",
+        "",
+        "Memory rules:",
+        "- low-quality crops never enter identity memory",
+        "- weak matches stay unresolved; timeout never creates P#",
+        "- low-conf detections recover tracks but cannot start them",
+        "- ended local tracks remain recoverable for 30 seconds",
+        "- candidate prototypes require repeated support",
+        "- merges require multi-sample evidence",
+        "- simultaneous same-camera IDs become cannot-link",
+    ]
+    problems = list(errors) + list(missing)
+    if problems:
+        lines.append("")
+        lines.append("Problems:")
+        lines.extend(problem[:100] for problem in problems[:6])
+    put_lines(tile, lines, start_y=28, line_height=25)
+    return tile
+
+
+def build_mosaic(
+    channel_states: dict[int, ChannelState],
+    registry: PersonRegistry,
+    matcher: CrossCameraMatcher,
+    zone_config: HandoverZoneConfig,
+    event_logger: EventLogger,
+    stream_type: str,
+    log_path: Path,
+    reid_pipeline: ReIDPipeline,
+    detector_pool: DetectorWorkerPool,
+) -> np.ndarray:
+    tiles = [
+        make_channel_tile(channel_states[channel].snapshot())
+        for channel in CHANNELS
+    ]
+    tiles.append(
+        make_status_tile(
+            registry,
+            matcher,
+            event_logger,
+            stream_type,
+            log_path,
+            reid_pipeline,
+            detector_pool,
+        )
+    )
+    tiles.append(make_validation_tile(zone_config, matcher))
+    rows: list[np.ndarray] = []
+    for row_index in range(MOSAIC_ROWS):
+        start = row_index * MOSAIC_COLUMNS
+        row_tiles = tiles[start:start + MOSAIC_COLUMNS]
+        while len(row_tiles) < MOSAIC_COLUMNS:
+            row_tiles.append(np.zeros((TILE_HEIGHT, TILE_WIDTH, 3), dtype=np.uint8))
+        rows.append(np.hstack(row_tiles))
+    return np.vstack(rows)
+
+
+
+# =============================================================================
+# Interactive handover-zone setup
+# =============================================================================
+
+SETUP_WINDOW_TITLE = "Handover Zone Setup"
+SOURCE_SETUP_WINDOW_TITLE = "Production Source Zone Setup"
+SETUP_DISPLAY_MAX_WIDTH = 1280
+
+
+def load_zone_draft(path: Path) -> dict[int, list[dict]]:
+    draft = {channel: [] for channel in CHANNELS}
+    if not path.exists():
+        return draft
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        channel_payload = payload.get("channels", payload)
+        if not isinstance(channel_payload, dict):
+            return draft
+        for channel in CHANNELS:
+            raw_zones = channel_payload.get(str(channel), [])
+            if not isinstance(raw_zones, list):
+                continue
+            for raw_zone in raw_zones:
+                if not isinstance(raw_zone, dict):
+                    continue
+                points = raw_zone.get("points")
+                if not isinstance(points, list) or len(points) != 4:
+                    continue
+                draft[channel].append(
+                    {
+                        "name": str(raw_zone.get("name", f"zone_{len(draft[channel]) + 1}")),
+                        "points": points,
+                        "links": list(raw_zone.get("links", [])),
+                    }
+                )
+    except Exception as error:
+        print(f"[ZONES] Could not load setup draft: {error}")
+    return draft
+
+
+def save_zone_draft(path: Path, draft: dict[int, list[dict]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"channels": {str(channel): draft.get(channel, []) for channel in CHANNELS}}
+    temporary = path.with_suffix(path.suffix + ".tmp")
+    temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    temporary.replace(path)
+    print(f"[ZONES] Saved {path.resolve()}")
+
+
+def next_zone_name(zones: list[dict]) -> str:
+    used = {str(zone.get("name", "")) for zone in zones}
+    index = 1
+    while f"zone_{index}" in used:
+        index += 1
+    return f"zone_{index}"
+
+
+@dataclass
+class ZoneSetupEditor:
+    path: Path
+    channel: int
+    draft: dict[int, list[dict]]
+    zone_kind: str = "handover"
+    display_points: list[tuple[int, int]] = field(default_factory=list)
+    preview: Optional[tuple[int, int]] = None
+    frame_size: tuple[int, int] = (1, 1)
+    display_size: tuple[int, int] = (1, 1)
+
+    def reset(self) -> None:
+        self.display_points.clear()
+        self.preview = None
+
+    def zones(self) -> list[dict]:
+        return self.draft.setdefault(self.channel, [])
+
+    def display_to_normalized(self, point: tuple[int, int]) -> Point:
+        display_width, display_height = self.display_size
+        return (
+            float(np.clip(point[0] / max(1, display_width), 0.0, 1.0)),
+            float(np.clip(point[1] / max(1, display_height), 0.0, 1.0)),
+        )
+
+    def add_current_zone(self) -> str:
+        points = [self.display_to_normalized(point) for point in self.display_points]
+        contour = np.asarray(points, dtype=np.float32).reshape((-1, 1, 2))
+        if not cv2.isContourConvex(contour) or abs(float(cv2.contourArea(contour))) < 1e-6:
+            raise ValueError("four points must form a non-zero convex polygon")
+        if self.zone_kind == "source":
+            used = {str(zone.get("name", "")) for zone in self.zones()}
+            source_index = 1
+            while f"source_{source_index}" in used:
+                source_index += 1
+            name = f"source_{source_index}"
+        else:
+            name = next_zone_name(self.zones())
+        zone_payload = {
+            "name": name,
+            "points": [[round(x, 4), round(y, 4)] for x, y in points],
+        }
+        if self.zone_kind == "handover":
+            zone_payload["links"] = []
+        self.zones().append(zone_payload)
+        save_zone_draft(self.path, self.draft)
+        return name
+
+    def delete_at(self, x: int, y: int) -> Optional[str]:
+        display_width, display_height = self.display_size
+        point = (float(x), float(y))
+        for index in range(len(self.zones()) - 1, -1, -1):
+            raw = self.zones()[index]
+            raw_points = raw.get("points", [])
+            if not isinstance(raw_points, list) or len(raw_points) != 4:
+                continue
+            polygon = np.asarray(
+                [
+                    [float(p[0]) * display_width, float(p[1]) * display_height]
+                    for p in raw_points
+                ],
+                dtype=np.float32,
+            )
+            if cv2.pointPolygonTest(polygon, point, False) >= 0:
+                name = str(raw.get("name", f"zone_{index + 1}"))
+                self.zones().pop(index)
+                save_zone_draft(self.path, self.draft)
+                return name
+        return None
+
+
+def zone_setup_mouse_callback(
+    event: int,
+    x: int,
+    y: int,
+    flags: int,
+    userdata: object,
+) -> None:
+    del flags
+    editor = userdata
+    if not isinstance(editor, ZoneSetupEditor):
+        return
+    if event == cv2.EVENT_MOUSEMOVE and editor.display_points:
+        editor.preview = (x, y)
+        return
+    if event == cv2.EVENT_LBUTTONDOWN:
+        editor.display_points.append((x, y))
+        editor.preview = (x, y)
+        if len(editor.display_points) == 4:
+            try:
+                name = editor.add_current_zone()
+                suffix = (
+                    "; edit links in JSON"
+                    if editor.zone_kind == "handover"
+                    else ""
+                )
+                print(
+                    f"[{editor.zone_kind.upper()} ZONES] "
+                    f"Added ch{editor.channel}/{name}{suffix}"
+                )
+            except ValueError as error:
+                print(f"[ZONES] Could not add zone: {error}")
+            editor.reset()
+        return
+    if event == cv2.EVENT_RBUTTONDOWN:
+        if editor.display_points:
+            editor.reset()
+            print("[ZONES] Cancelled drawing")
+        else:
+            removed = editor.delete_at(x, y)
+            if removed:
+                print(f"[ZONES] Deleted ch{editor.channel}/{removed}")
+
+
+def draw_zone_setup_overlay(display: np.ndarray, editor: ZoneSetupEditor) -> None:
+    width, height = editor.display_size
+    for raw_zone in editor.zones():
+        points = raw_zone.get("points", [])
+        if not isinstance(points, list) or len(points) != 4:
+            continue
+        polygon = np.asarray(
+            [[float(p[0]) * width, float(p[1]) * height] for p in points],
+            dtype=np.int32,
+        )
+        links = list(raw_zone.get("links", []))
+        if editor.zone_kind == "source":
+            color = (255, 80, 255)
+            label = f"SOURCE:{raw_zone.get('name', 'source')}"
+        else:
+            color = (80, 220, 80) if links else (0, 200, 255)
+            label = (
+                f"{raw_zone.get('name', 'zone')} "
+                f"links={links or 'edit JSON'}"
+            )
+        cv2.polylines(display, [polygon], True, color, 2, cv2.LINE_AA)
+        anchor = tuple(int(value) for value in polygon[0])
+        cv2.putText(
+            display,
+            label,
+            (anchor[0] + 4, max(18, anchor[1] - 6)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.48,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+
+    preview = list(editor.display_points)
+    if editor.preview is not None and len(preview) < 4:
+        preview.append(editor.preview)
+    if len(preview) >= 2:
+        for start, end in zip(preview, preview[1:]):
+            cv2.line(display, start, end, (0, 255, 255), 2, cv2.LINE_AA)
+        if len(editor.display_points) >= 3 and editor.preview is not None:
+            cv2.line(display, preview[-1], preview[0], (0, 255, 255), 1, cv2.LINE_AA)
+    for index, point in enumerate(preview, start=1):
+        cv2.circle(display, point, 4, (0, 255, 255), -1, cv2.LINE_AA)
+        cv2.putText(
+            display,
+            str(index),
+            (point[0] + 5, point[1] - 5),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (0, 255, 255),
+            1,
+            cv2.LINE_AA,
+        )
+
+
+def setup_display_frame(frame: np.ndarray) -> np.ndarray:
+    height, width = frame.shape[:2]
+    if width <= SETUP_DISPLAY_MAX_WIDTH:
+        return frame.copy()
+    scale = SETUP_DISPLAY_MAX_WIDTH / width
+    return cv2.resize(
+        frame,
+        (int(round(width * scale)), int(round(height * scale))),
+        interpolation=cv2.INTER_AREA,
+    )
+
+
+def run_zone_setup(
+    path: Path,
+    username: str,
+    password: str,
+    stream_type: str,
+    start_channel: int,
+    zone_kind: str = "handover",
+) -> None:
+    if start_channel not in CHANNELS:
+        raise ValueError(f"--setup-channel must be one of {CHANNELS}")
+    if zone_kind not in {"handover", "source"}:
+        raise ValueError("zone_kind must be 'handover' or 'source'")
+    editor = ZoneSetupEditor(
+        path=path,
+        channel=start_channel,
+        draft=load_zone_draft(path),
+        zone_kind=zone_kind,
+    )
+    window_title = (
+        SOURCE_SETUP_WINDOW_TITLE
+        if zone_kind == "source"
+        else SETUP_WINDOW_TITLE
+    )
+    states = {channel: ChannelState(channel, frame_queue_size=1) for channel in CHANNELS}
+    stop_event = threading.Event()
+    threads = [
+        threading.Thread(
+            target=capture_worker,
+            args=(states[channel], username, password, stream_type, stop_event),
+            daemon=True,
+            name=f"ZoneSetup-ch{channel}",
+        )
+        for channel in CHANNELS
+    ]
+    cv2.namedWindow(window_title, cv2.WINDOW_NORMAL)
+    cv2.setMouseCallback(window_title, zone_setup_mouse_callback, editor)
+    for thread in threads:
+        thread.start()
+    print(f"[{zone_kind.upper()} ZONES] LMB x4 draw | RMB cancel/delete | P/N camera | S save | Q quit")
+    try:
+        while not stop_event.is_set():
+            snapshot = states[editor.channel].snapshot()
+            if snapshot.frame is None:
+                display = np.zeros((360, 640, 3), dtype=np.uint8)
+                cv2.putText(
+                    display,
+                    f"ch{editor.channel}: {snapshot.status}",
+                    (20, 40),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.8,
+                    (0, 255, 255),
+                    2,
+                    cv2.LINE_AA,
+                )
+            else:
+                display = setup_display_frame(snapshot.frame)
+                editor.frame_size = (snapshot.frame.shape[1], snapshot.frame.shape[0])
+            editor.display_size = (display.shape[1], display.shape[0])
+            draw_zone_setup_overlay(display, editor)
+            cv2.putText(
+                display,
+                f"ch{editor.channel} | zones={len(editor.zones())} | {path.name}",
+                (12, 24),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.58,
+                (0, 255, 255),
+                2,
+                cv2.LINE_AA,
+            )
+            cv2.putText(
+                display,
+                "LMB x4 draw | RMB cancel/delete | P/N camera | S save | Q quit",
+                (12, display.shape[0] - 14),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 255, 255),
+                1,
+                cv2.LINE_AA,
+            )
+            cv2.imshow(window_title, display)
+            key = cv2.waitKeyEx(10)
+            if key < 0:
+                continue
+            ascii_key = key & 0xFF
+            if ascii_key in (ord("q"), 27):
+                break
+            if ascii_key in (ord("p"), ord("P")):
+                index = CHANNELS.index(editor.channel)
+                editor.channel = CHANNELS[(index - 1) % len(CHANNELS)]
+                editor.reset()
+            elif ascii_key in (ord("n"), ord("N")):
+                index = CHANNELS.index(editor.channel)
+                editor.channel = CHANNELS[(index + 1) % len(CHANNELS)]
+                editor.reset()
+            elif ascii_key == ord("s"):
+                save_zone_draft(path, editor.draft)
+    finally:
+        stop_event.set()
+        for thread in threads:
+            thread.join(timeout=(OPEN_TIMEOUT_MS / 1000.0) + 0.5)
+        cv2.destroyAllWindows()
+
+
+# =============================================================================
+# CLI and main
+# =============================================================================
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Stable multi-camera pose-box person ReID with local-track resurrection, "
+            "trusted/candidate prototype banks, open-set thresholds, conservative "
+            "merging, and optional reciprocal-zone gating."
+        )
+    )
+    parser.add_argument("--model", default=DETECTOR_MODEL_PATH)
+    parser.add_argument(
+        "--symbol-model",
+        type=Path,
+        default=None,
+        help=(
+            "Optional six-class YOLO symbol detector. When omitted, the "
+            "pose -> helmet pipeline runs without the third stage."
+        ),
+    )
+    parser.add_argument(
+        "--symbol-preprocessing",
+        choices=("none", "clahe"),
+        default="clahe",
+        help=(
+            "Preprocessing applied only to 640x640 symbol-model hat crops. "
+            "Use 'clahe' for the grayscale+CLAHE-trained weights."
+        ),
+    )
+    parser.add_argument(
+        "--symbol-conf",
+        type=float,
+        default=SYMBOL_CONFIDENCE,
+        help="Confidence threshold for the third-stage symbol detector.",
+    )
+    parser.add_argument(
+        "--helmet-head-max-distance",
+        type=float,
+        default=HELMET_HEAD_MAX_DISTANCE_RATIO,
+        help=(
+            "Maximum distance from visible head landmarks to a helmet bbox, "
+            "normalized by shoulder-to-hip torso length. Person bbox height "
+            "is used when torso keypoints are unavailable. Unmatched helmets "
+            "do not enter symbol inference."
+        ),
+    )
+    parser.add_argument(
+        "--symbol-min-detections",
+        type=int,
+        default=SYMBOL_MIN_DETECTIONS_PER_GROUP,
+        help=(
+            "Minimum accumulated detections required independently for square, "
+            "triangle, and circle before a binary code can be inferred."
+        ),
+    )
+    parser.add_argument(
+        "--symbol-min-frames",
+        type=int,
+        default=SYMBOL_MIN_DISTINCT_FRAMES_PER_GROUP,
+        help=(
+            "Minimum distinct processed frames contributing to every symbol group."
+        ),
+    )
+    parser.add_argument(
+        "--symbol-min-winner-share",
+        type=float,
+        default=SYMBOL_MIN_WINNER_SHARE,
+        help="Minimum confidence-weighted share of the winning dotted/plain variant.",
+    )
+    parser.add_argument(
+        "--symbol-min-vote-margin",
+        type=float,
+        default=SYMBOL_MIN_NORMALIZED_MARGIN,
+        help="Minimum normalized confidence-weighted margin between variants.",
+    )
+    parser.add_argument(
+        "--stream-type",
+        choices=("main", "sub"),
+        default=DEFAULT_STREAM_TYPE,
+    )
+    parser.add_argument("--imgsz", type=int, default=IMAGE_SIZE)
+    parser.add_argument(
+        "--conf",
+        type=float,
+        default=CONFIDENCE_THRESHOLD,
+        help="Minimum confidence allowed to start a new local person track.",
+    )
+    parser.add_argument(
+        "--detector-low-conf",
+        type=float,
+        default=DETECTOR_LOW_CONFIDENCE,
+        help="YOLO threshold for recovery-only detections.",
+    )
+    parser.add_argument("--reid-model", default=REID_MODEL_NAME)
+    parser.add_argument(
+        "--reid-batch-size",
+        type=int,
+        default=REID_BATCH_SIZE,
+        help="Maximum person crops per Torchreid GPU batch.",
+    )
+    parser.add_argument(
+        "--frame-queue-size",
+        type=int,
+        default=CAPTURE_FRAME_QUEUE_SIZE,
+        help="Per-camera bounded capture queue. Oldest frames are dropped on overflow.",
+    )
+    parser.add_argument(
+        "--detector-batch-size",
+        type=int,
+        default=DETECTOR_BATCH_SIZE,
+        help="Maximum camera frames per YOLO call; smaller batches reduce latency.",
+    )
+    parser.add_argument(
+        "--detector-workers",
+        type=int,
+        default=DETECTOR_WORKERS,
+        help=(
+            "Number of independent YOLO Pose model instances. Cameras are split "
+            "into balanced fixed groups across workers."
+        ),
+    )
+    parser.add_argument(
+        "--detector-result-queue-size",
+        type=int,
+        default=DETECTOR_RESULT_QUEUE_SIZE,
+        help="Maximum completed YOLO batches waiting for the coordinator.",
+    )
+    parser.add_argument(
+        "--no-explicit-cuda-streams",
+        action="store_true",
+        help="Use PyTorch's default CUDA stream instead of one stream per worker.",
+    )
+    parser.add_argument(
+        "--batch-gather-ms",
+        type=float,
+        default=INFERENCE_BATCH_GATHER_SECONDS * 1000.0,
+        help="Maximum wait used to gather a detector micro-batch.",
+    )
+    parser.add_argument(
+        "--reid-refresh-seconds",
+        type=float,
+        default=REID_REFRESH_SECONDS,
+        help="Minimum OSNet refresh interval for an easy geometry-matched track.",
+    )
+    parser.add_argument(
+        "--idle-scan-seconds",
+        type=float,
+        default=IDLE_CAMERA_SCAN_INTERVAL_SECONDS,
+        help="Heartbeat interval for cameras with no motion and no local tracks.",
+    )
+    parser.add_argument(
+        "--tracked-idle-scan-seconds",
+        type=float,
+        default=TRACKED_IDLE_SCAN_INTERVAL_SECONDS,
+        help="Scan interval for cameras with tracks but no current scene motion.",
+    )
+    parser.add_argument(
+        "--active-min-interval",
+        type=float,
+        default=ACTIVE_CAMERA_MIN_INTERVAL_SECONDS,
+        help="Minimum interval between detector updates for active cameras.",
+    )
+    parser.add_argument(
+        "--reid-queue-size",
+        type=int,
+        default=REID_TASK_QUEUE_SIZE,
+        help="Maximum pending asynchronous OSNet crop tasks.",
+    )
+    parser.add_argument(
+        "--reid-gather-ms",
+        type=float,
+        default=REID_WORKER_GATHER_SECONDS * 1000.0,
+        help="Maximum wait used to gather one asynchronous OSNet batch.",
+    )
+    parser.add_argument(
+        "--reid-result-max-age",
+        type=float,
+        default=REID_RESULT_MAX_AGE_SECONDS,
+        help="Discard embeddings returned after this many seconds.",
+    )
+    parser.add_argument(
+        "--ui-wait-ms",
+        type=int,
+        default=UI_WAIT_MS,
+        help="OpenCV UI wait time; 1 ms gives the highest display refresh.",
+    )
+    parser.add_argument("--reid-weights", type=Path, default=DEFAULT_REID_WEIGHTS)
+    parser.add_argument("--assign-threshold", type=float, default=ASSIGN_SIMILARITY_THRESHOLD)
+    parser.add_argument("--assign-margin", type=float, default=ASSIGN_SECOND_BEST_MARGIN)
+    parser.add_argument("--new-person-max-sim", type=float, default=NEW_PERSON_MAX_SIMILARITY)
+    parser.add_argument("--merge-threshold", type=float, default=MERGE_SIMILARITY_THRESHOLD)
+    parser.add_argument("--merge-margin", type=float, default=MERGE_SECOND_BEST_MARGIN)
+    parser.add_argument("--zone-overlap", type=float, default=ZONE_BBOX_OVERLAP_MIN_FRACTION)
+    parser.add_argument("--zones", type=Path, default=HANDOVER_ZONES_PATH)
+    parser.add_argument(
+        "--source-zones",
+        type=Path,
+        default=SOURCE_ZONES_PATH,
+        help="Channel-wise production/source polygons used by behavior analysis.",
+    )
+    parser.add_argument("--require-zone-handover", action="store_true")
+    parser.add_argument("--setup-zones", action="store_true")
+    parser.add_argument(
+        "--setup-source-zones",
+        action="store_true",
+        help="Open the four-click editor for production/source polygons.",
+    )
+    parser.add_argument("--setup-channel", type=int, default=CHANNELS[0])
+    parser.add_argument("--log", type=Path, default=DEFAULT_LOG_PATH)
+    return parser.parse_args()
+
+
+def validate_similarity(name: str, value: float) -> None:
+    if not -1.0 <= value <= 1.0:
+        raise ValueError(f"{name} must be in [-1, 1]")
+
+
+def main() -> None:
+    global SYMBOL_MODEL_ACTIVE
+    global HELMET_HEAD_MAX_DISTANCE_RATIO
+    global SYMBOL_MIN_DETECTIONS_PER_GROUP
+    global SYMBOL_MIN_DISTINCT_FRAMES_PER_GROUP
+    global SYMBOL_MIN_WINNER_SHARE
+    global SYMBOL_MIN_NORMALIZED_MARGIN
+
+    args = parse_args()
+    SYMBOL_MODEL_ACTIVE = args.symbol_model is not None
+    HELMET_HEAD_MAX_DISTANCE_RATIO = args.helmet_head_max_distance
+    SYMBOL_MIN_DETECTIONS_PER_GROUP = args.symbol_min_detections
+    SYMBOL_MIN_DISTINCT_FRAMES_PER_GROUP = args.symbol_min_frames
+    SYMBOL_MIN_WINNER_SHARE = args.symbol_min_winner_share
+    SYMBOL_MIN_NORMALIZED_MARGIN = args.symbol_min_vote_margin
+    try:
+        username = os.environ["CAMERA_LOGIN"]
+        password = os.environ["CAMERA_PASSWORD"]
+    except KeyError as error:
+        raise RuntimeError(
+            "Set CAMERA_LOGIN and CAMERA_PASSWORD before running the script."
+        ) from error
+
+    topology_errors = validate_simultaneous_visibility()
+    if topology_errors:
+        raise ValueError(
+            "Invalid SIMULTANEOUS_VISIBILITY: " + "; ".join(topology_errors)
+        )
+
+    validate_similarity("--assign-threshold", args.assign_threshold)
+    validate_similarity("--new-person-max-sim", args.new_person_max_sim)
+    validate_similarity("--merge-threshold", args.merge_threshold)
+    if args.new_person_max_sim >= args.assign_threshold:
+        raise ValueError("--new-person-max-sim must be lower than --assign-threshold")
+    if args.assign_margin < 0 or args.merge_margin < 0:
+        raise ValueError("margins must be non-negative")
+    if not 0.0 <= args.zone_overlap <= 1.0:
+        raise ValueError("--zone-overlap must be in [0,1]")
+    if not 0.0 <= args.detector_low_conf <= args.conf <= 1.0:
+        raise ValueError(
+            "Require 0 <= --detector-low-conf <= --conf <= 1"
+        )
+    if not 0.0 <= args.symbol_conf <= 1.0:
+        raise ValueError("--symbol-conf must be in [0,1]")
+    if args.helmet_head_max_distance <= 0.0:
+        raise ValueError("--helmet-head-max-distance must be positive")
+    if args.symbol_min_detections < 1:
+        raise ValueError("--symbol-min-detections must be positive")
+    if args.symbol_min_frames < 1:
+        raise ValueError("--symbol-min-frames must be positive")
+    if not 0.5 < args.symbol_min_winner_share <= 1.0:
+        raise ValueError("--symbol-min-winner-share must be in (0.5,1]")
+    if not 0.0 <= args.symbol_min_vote_margin <= 1.0:
+        raise ValueError("--symbol-min-vote-margin must be in [0,1]")
+    if args.symbol_model is not None and not args.symbol_model.is_file():
+        raise FileNotFoundError(f"Symbol model not found: {args.symbol_model}")
+    if args.reid_batch_size < 1:
+        raise ValueError("--reid-batch-size must be positive")
+    if args.frame_queue_size < 1:
+        raise ValueError("--frame-queue-size must be positive")
+    if not 1 <= args.detector_batch_size <= len(CHANNELS):
+        raise ValueError(f"--detector-batch-size must be in [1,{len(CHANNELS)}]")
+    if not 1 <= args.detector_workers <= len(CHANNELS):
+        raise ValueError(f"--detector-workers must be in [1,{len(CHANNELS)}]")
+    if args.detector_result_queue_size < 1:
+        raise ValueError("--detector-result-queue-size must be positive")
+    if args.batch_gather_ms < 0:
+        raise ValueError("--batch-gather-ms must be non-negative")
+    if args.reid_refresh_seconds < 0:
+        raise ValueError("--reid-refresh-seconds must be non-negative")
+    if args.idle_scan_seconds <= 0:
+        raise ValueError("--idle-scan-seconds must be positive")
+    if args.tracked_idle_scan_seconds <= 0:
+        raise ValueError("--tracked-idle-scan-seconds must be positive")
+    if args.active_min_interval < 0:
+        raise ValueError("--active-min-interval must be non-negative")
+    if args.reid_queue_size < 1:
+        raise ValueError("--reid-queue-size must be positive")
+    if args.reid_gather_ms < 0:
+        raise ValueError("--reid-gather-ms must be non-negative")
+    if args.reid_result_max_age <= 0:
+        raise ValueError("--reid-result-max-age must be positive")
+    if args.ui_wait_ms < 1:
+        raise ValueError("--ui-wait-ms must be positive")
+    if args.setup_zones and args.setup_source_zones:
+        raise ValueError(
+            "Use only one of --setup-zones or --setup-source-zones at a time"
+        )
+
+    print(f"[CONFIG] channels={CHANNELS}")
+    print(
+        f"[CONFIG] pose_detector={args.model} device={DEVICE} imgsz={args.imgsz} "
+        f"low_conf={args.detector_low_conf:.3f} new_track_conf={args.conf:.3f}"
+    )
+    if HELMET_REID:
+        print(
+            f"[CONFIG] mode=helmet_symbol_code_reid OSNet=disabled "
+            f"helmet_model={HELMET_MODEL_PATH} "
+            f"helmet_conf={HELMET_CONFIDENCE:.2f} helmet_imgsz={HELMET_IMAGE_SIZE} "
+            f"head_max_distance={HELMET_HEAD_MAX_DISTANCE_RATIO:.3f} torso_lengths"
+        )
+        print(
+            f"[CONFIG] symbol_model={args.symbol_model or 'disabled'} "
+            f"symbol_preprocessing={args.symbol_preprocessing} "
+            f"symbol_conf={args.symbol_conf:.3f} symbol_imgsz={SYMBOL_IMAGE_SIZE} "
+            f"hat_padding={SYMBOL_HAT_PADDING_FRACTION:.2f}"
+        )
+        print(
+            f"[CONFIG] symbol_vote_bank min_detections={SYMBOL_MIN_DETECTIONS_PER_GROUP} "
+            f"min_frames={SYMBOL_MIN_DISTINCT_FRAMES_PER_GROUP} "
+            f"winner_share={SYMBOL_MIN_WINNER_SHARE:.2f} "
+            f"vote_margin={SYMBOL_MIN_NORMALIZED_MARGIN:.2f} "
+            f"confirm_updates={SYMBOL_CODE_CONFIRMATION_UPDATES} "
+            f"replace_updates={SYMBOL_CODE_REPLACEMENT_UPDATES}"
+        )
+    else:
+        print(
+            f"[CONFIG] reid={args.reid_model} weights={args.reid_weights.resolve()} "
+            f"batch={args.reid_batch_size} refresh={args.reid_refresh_seconds:.2f}s"
+        )
+    print(
+        f"[CONFIG] frame_queue={args.frame_queue_size} "
+        f"detector_workers={args.detector_workers} "
+        f"worker_batch={args.detector_batch_size} "
+        f"streams={'default' if args.no_explicit_cuda_streams else 'explicit'} "
+        f"gather={args.batch_gather_ms:.1f}ms ui_wait={args.ui_wait_ms}ms"
+    )
+    print(
+        f"[CONFIG] motion_scheduler idle_scan={args.idle_scan_seconds:.2f}s "
+        f"tracked_idle={args.tracked_idle_scan_seconds:.2f}s "
+        f"active_min={args.active_min_interval:.3f}s"
+    )
+    if not HELMET_REID:
+        print(
+            f"[CONFIG] async_reid queue={args.reid_queue_size} "
+            f"gather={args.reid_gather_ms:.1f}ms max_age={args.reid_result_max_age:.1f}s "
+            f"assigned_refresh={args.reid_refresh_seconds:.2f}s"
+        )
+        print(
+            f"[CONFIG] assign={args.assign_threshold:.3f} margin={args.assign_margin:.3f} "
+            f"new_max={args.new_person_max_sim:.3f}"
+        )
+        print(
+            f"[CONFIG] merge={args.merge_threshold:.3f} margin={args.merge_margin:.3f} "
+            f"support={MERGE_MIN_SUPPORTING_SAMPLES}"
+        )
+    simultaneous_pairs = sorted({
+        tuple(sorted((channel, other)))
+        for channel, others in SIMULTANEOUS_VISIBILITY.items()
+        for other in others
+    })
+    print(f"[CONFIG] simultaneous_visibility={simultaneous_pairs}")
+    print(f"[CONFIG] require_zone_handover={args.require_zone_handover}")
+    print(
+        f"[CONFIG] source_zones={args.source_zones.resolve()} "
+        f"ui_debug={UI_DEBUG_MODE}"
+    )
+
+    if args.setup_zones:
+        run_zone_setup(
+            path=args.zones,
+            username=username,
+            password=password,
+            stream_type=args.stream_type,
+            start_channel=args.setup_channel,
+            zone_kind="handover",
+        )
+        return
+    if args.setup_source_zones:
+        run_zone_setup(
+            path=args.source_zones,
+            username=username,
+            password=password,
+            stream_type=args.stream_type,
+            start_channel=args.setup_channel,
+            zone_kind="source",
+        )
+        return
+
+    if HELMET_REID:
+        reid_pipeline: ReIDPipeline = DisabledReIDPipeline()
+    else:
+        embedder = TorchreidEmbedder(
+            args.reid_model,
+            args.reid_weights,
+            REID_DEVICE,
+            batch_size=args.reid_batch_size,
+        )
+        reid_pipeline = AsyncReIDPipeline(
+            embedder,
+            task_queue_size=args.reid_queue_size,
+            gather_seconds=args.reid_gather_ms / 1000.0,
+            result_max_age_seconds=args.reid_result_max_age,
+        )
+    zone_config = HandoverZoneConfig(args.zones)
+    source_zone_config = SourceZoneConfig(args.source_zones)
+    channel_states = {
+        channel: ChannelState(channel, frame_queue_size=args.frame_queue_size)
+        for channel in CHANNELS
+    }
+    trackers = {channel: LocalPersonTracker(channel) for channel in CHANNELS}
+    registry = PersonRegistry(
+        assign_threshold=args.assign_threshold,
+        assign_margin=args.assign_margin,
+        new_person_max_similarity=args.new_person_max_sim,
+        merge_threshold=args.merge_threshold,
+        merge_margin=args.merge_margin,
+    )
+    matcher = CrossCameraMatcher(
+        minimum_bbox_overlap=args.zone_overlap,
+        require_zone=args.require_zone_handover,
+    )
+    event_logger = EventLogger(args.log)
+    stop_event = threading.Event()
+    detector_pool = DetectorWorkerPool(
+        model_path=args.model,
+        worker_count=args.detector_workers,
+        worker_batch_size=args.detector_batch_size,
+        image_size=args.imgsz,
+        new_track_confidence=args.conf,
+        detector_low_confidence=args.detector_low_conf,
+        symbol_model_path=args.symbol_model,
+        symbol_preprocessing=args.symbol_preprocessing,
+        symbol_confidence=args.symbol_conf,
+        result_queue_size=args.detector_result_queue_size,
+        use_explicit_cuda_streams=not args.no_explicit_cuda_streams,
+    )
+    print(f"[CONFIG] worker_groups={detector_pool.channel_groups}")
+
+    capture_threads = [
+        threading.Thread(
+            target=capture_worker,
+            args=(
+                channel_states[channel],
+                username,
+                password,
+                args.stream_type,
+                stop_event,
+            ),
+            name=f"Capture-ch{channel}",
+            daemon=True,
+        )
+        for channel in CHANNELS
+    ]
+    inference_thread = threading.Thread(
+        target=inference_worker,
+        args=(
+            channel_states,
+            stop_event,
+            detector_pool,
+            reid_pipeline,
+            trackers,
+            registry,
+            matcher,
+            zone_config,
+            source_zone_config,
+            event_logger,
+            args.detector_batch_size,
+            args.batch_gather_ms / 1000.0,
+            args.idle_scan_seconds,
+            args.tracked_idle_scan_seconds,
+            args.active_min_interval,
+            args.reid_refresh_seconds,
+        ),
+        name="ConcurrentYOLOPoseCoordinator",
+        daemon=True,
+    )
+
+    cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
+    cv2.resizeWindow(WINDOW_TITLE, WINDOW_WIDTH, WINDOW_HEIGHT)
+    for thread in capture_threads:
+        thread.start()
+    reid_pipeline.start(stop_event)
+    detector_pool.start(stop_event)
+    inference_thread.start()
+
+    last_mosaic: Optional[np.ndarray] = None
+    try:
+        while not stop_event.is_set():
+            mosaic = build_mosaic(
+                channel_states,
+                registry,
+                matcher,
+                zone_config,
+                event_logger,
+                args.stream_type,
+                args.log,
+                reid_pipeline,
+                detector_pool,
+            )
+            last_mosaic = mosaic
+            cv2.imshow(WINDOW_TITLE, mosaic)
+            key = cv2.waitKeyEx(args.ui_wait_ms)
+            if key < 0:
+                continue
+            ascii_key = key & 0xFF
+            if ascii_key in (ord("q"), 27):
+                break
+            if ascii_key == ord("z"):
+                zone_config.reload()
+            elif ascii_key == ord("x"):
+                source_zone_config.reload()
+            elif ascii_key == ord("s") and last_mosaic is not None:
+                SNAPSHOT_DIR.mkdir(parents=True, exist_ok=True)
+                timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+                prefix = "helmet_local" if HELMET_REID else "strong_reid"
+                path = SNAPSHOT_DIR / f"{prefix}_{timestamp}.jpg"
+                ok = cv2.imwrite(str(path), last_mosaic)
+                print(f"[SNAPSHOT] {'saved' if ok else 'failed'}: {path}")
+    finally:
+        print("[APP] stopping")
+        stop_event.set()
+        for thread in capture_threads:
+            thread.join(timeout=(OPEN_TIMEOUT_MS / 1000.0) + 0.5)
+        inference_thread.join(timeout=3.0)
+        detector_pool.join(timeout_per_worker=4.0)
+        reid_pipeline.join(timeout=3.0)
+        cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
